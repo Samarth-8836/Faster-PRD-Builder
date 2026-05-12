@@ -14,6 +14,12 @@ import {
   VALIDATE_SYSTEM,
 } from "./phase1";
 import {
+  ITEM_IMPACT_CORRECTIVE_HINT,
+  ITEM_IMPACT_EXAMPLE_ASSISTANT,
+  ITEM_IMPACT_EXAMPLE_USER,
+  ITEM_IMPACT_SYSTEM,
+} from "./phase2.item_impact";
+import {
   DRIFT_CHECK_CORRECTIVE_HINT,
   DRIFT_CHECK_EXAMPLE_ASSISTANT,
   DRIFT_CHECK_EXAMPLE_USER,
@@ -96,6 +102,7 @@ export type PromptSlug =
   | "phase2.screen_correct"
   | "phase2.conversation"
   | "phase2.drift_check"
+  | "phase2.item_impact"
   | "phase2.dummy_data"
   | "phase2.wireframe_shell"
   | "phase2.screen_html"
@@ -211,6 +218,16 @@ const REGISTRY: Record<PromptSlug, PromptSpec> = {
       },
     ],
     correctiveHint: DRIFT_CHECK_CORRECTIVE_HINT,
+  },
+  "phase2.item_impact": {
+    system: ITEM_IMPACT_SYSTEM,
+    fewShot: [
+      {
+        user: ITEM_IMPACT_EXAMPLE_USER,
+        assistant: ITEM_IMPACT_EXAMPLE_ASSISTANT,
+      },
+    ],
+    correctiveHint: ITEM_IMPACT_CORRECTIVE_HINT,
   },
   "phase2.dummy_data": {
     system: DUMMY_DATA_SYSTEM,

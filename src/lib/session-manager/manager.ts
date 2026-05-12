@@ -4,9 +4,11 @@ import {
   runConversation,
   runDriftCheck,
   runFirstMessage,
+  runItemImpactAnalysis,
   runPhase2Conversation,
   runTitle,
   runValidate,
+  type ItemSummary,
 } from "@/lib/operations";
 import { PipelineEngine } from "@/lib/pipeline";
 import { DEFAULT_PIPELINE_ID, getPipeline } from "@/lib/pipeline/configs";
@@ -326,6 +328,19 @@ export class SessionManager {
           // bumps `pipelineVersion` once the iteration settles.
           await this.handlePhase2ReviewChat(refreshed, trimmed, sse, signal);
           return;
+        case "review:item":
+          // M14.6: iteration during per-item review. Classify + drift
+          // check then run the impact analyzer to find affected items
+          // (surgically regenerate them instead of discarding everything
+          // after the paused index).
+          await this.handlePhase2ReviewItemChat(
+            refreshed,
+            state,
+            trimmed,
+            sse,
+            signal
+          );
+          return;
         case "running":
           throw new SessionBusyError(sessionId);
       }
@@ -460,6 +475,238 @@ export class SessionManager {
       summary: conv.summary,
       preview,
     });
+  }
+
+  /**
+   * M14.6 — iteration during per-item review. The user is paused at
+   * `review:item:<stepId>:<itemId>` and types a change request in chat.
+   *
+   * Flow:
+   *   1. Classify (question vs change) via the existing review-chat
+   *      classifier. Question mode answers in chat and returns.
+   *   2. Drift check. DRIFT / FLAG return a banner only — no state
+   *      change.
+   *   3. If the classifier picked a different firstImpactStepId than
+   *      the currently-paused step, fall back to the standard
+   *      cascade-preview path (M12.1). That's a full rewind through
+   *      a different step.
+   *   4. Same-step path: run the impact analyzer LLM call. It returns
+   *      which items in the current fanout substep need regenerating.
+   *   5. For each affected item: clear from partialResults, mark
+   *      needsReReview, emit slot_item_marked(updated). Abort any
+   *      in-flight lookaheads. Append a change-log entry so future
+   *      regens see the rationale.
+   *   6. Re-dispatch the stage. The fanout sees affected items missing
+   *      from priorResults, regens them in order, pauses on the first
+   *      one. Unaffected items stay reviewed and skipped.
+   */
+  private async handlePhase2ReviewItemChat(
+    session: Session,
+    state: Extract<SessionLifecycle, { kind: "review:item" }>,
+    message: string,
+    sse: SSEWriter,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const pipeline = pipelineFor(session);
+    const stepIdStr = String(state.stepId);
+    const stepProducedSlot =
+      (pipeline.steps.find((s) => s.id === state.stepId)?.produces[0] as string) ?? "";
+
+    const conv = await runPhase2Conversation({
+      session,
+      userMessage: message,
+      signal,
+    });
+    clearPendingPreview(session.id);
+
+    if (conv.mode === "question") {
+      sse.send({ type: "assistant_message", content: conv.answer });
+      await this.storage.appendChat(session.id, {
+        role: "assistant",
+        content: conv.answer,
+        ts: new Date().toISOString(),
+      });
+      return;
+    }
+
+    // Change mode — drift check first.
+    const contract = getMarkdownContent(session.slots, pipeline.driftAnchor) ?? "";
+    const drift = await runDriftCheck({
+      contract,
+      changeDescription: conv.description,
+      promptSlug: pipeline.reviewChat.driftPrompt,
+      signal,
+    });
+    sse.send({
+      type: "drift",
+      classification: drift.classification,
+      driftType: drift.type,
+      reason: drift.reason,
+      scope: conv.firstImpactStepId,
+    });
+    if (drift.classification !== "COMPATIBLE") return;
+
+    // Cross-step change: fall back to standard cascade preview. The
+    // user wants to change something in a different step than the one
+    // they're paused on (e.g., reviewing screens but wants to change a
+    // workflow). This is a full rewind, not a per-item regen.
+    if (
+      conv.firstImpactStepId &&
+      String(conv.firstImpactStepId) !== stepIdStr
+    ) {
+      const preview = engineFor(session.pipelineId).previewCascade({
+        firstImpactStepId: conv.firstImpactStepId as StepId,
+        firstImpactItemId: conv.firstImpactItemId,
+        slots: session.slots,
+      });
+      setPendingPreview(
+        session.id,
+        preview,
+        conv.description,
+        conv.summary
+      );
+      sse.send({
+        type: "cascade_preview",
+        description: conv.description,
+        summary: conv.summary,
+        preview,
+      });
+      return;
+    }
+
+    // Same-step path — run the impact analyzer.
+    const review = session.itemReviewState?.[stepIdStr];
+    if (!review || review.generationOrder.length === 0) {
+      sse.send({
+        type: "progress",
+        op: "phase2.item_impact",
+        status: "failed",
+        note:
+          "No item-review state for this step — can't run targeted analysis.",
+      });
+      return;
+    }
+
+    const items: ItemSummary[] = review.generationOrder.map((id) => ({
+      id,
+      status:
+        review.partialResults[id] !== undefined ? "generated" : "pending",
+      summary: extractItemSummary(id, review.partialResults[id]),
+    }));
+
+    let impact;
+    try {
+      impact = await runItemImpactAnalysis({
+        changeDescription: conv.description,
+        contract,
+        domain: deriveDomain(stepIdStr),
+        items,
+        signal,
+      });
+    } catch (err) {
+      sse.send({
+        type: "progress",
+        op: "phase2.item_impact",
+        status: "failed",
+        note:
+          "Impact analysis failed: " +
+          (err instanceof Error ? err.message : String(err)) +
+          ". The change was not applied — try rephrasing or use rollback.",
+      });
+      return;
+    }
+
+    // Persist the user's change to chat (canonical "change applied"
+    // record) only AFTER drift+impact have succeeded. This mirrors
+    // the existing confirmCascade pattern: don't leave false-positive
+    // chat records for cancelled / drift-rejected attempts.
+    sse.send({ type: "assistant_message", content: conv.summary });
+    await this.storage.appendChat(session.id, {
+      role: "assistant",
+      content: conv.summary,
+      ts: new Date().toISOString(),
+    });
+
+    // Append the confirmed change to the changelog so subsequent
+    // regens render <change_history> with this rationale.
+    await this.storage.appendChangeLog(session.id, {
+      ts: new Date().toISOString(),
+      description: conv.description,
+      summary: conv.summary,
+      firstImpactStepId: stepIdStr,
+    });
+
+    // Abort any in-flight lookahead — the upcoming items may be in
+    // the affected set, or their context just shifted.
+    abortLookaheads(session.id);
+
+    // Apply impact: clear affected items from partialResults, mark
+    // needsReReview, clear their reviewed flag (so the step approve
+    // gate triggers again).
+    const updatedReview = {
+      ...review,
+      reviewed: { ...review.reviewed },
+      needsReReview: { ...review.needsReReview },
+      partialResults: { ...review.partialResults },
+      generationOrder: [...review.generationOrder],
+    };
+    for (const id of impact.affected) {
+      delete updatedReview.partialResults[id];
+      updatedReview.needsReReview[id] = true;
+      delete updatedReview.reviewed[id];
+    }
+    await this.storage.setItemReviewState(
+      session.id,
+      stepIdStr,
+      updatedReview
+    );
+
+    // Emit slot_item_marked(updated) for each affected so the client
+    // surfaces the ⚠ badge immediately. The fanout below will fire
+    // slot_item_ready when each regenerates.
+    for (const id of impact.affected) {
+      sse.send({
+        type: "slot_item_marked",
+        slotId: stepProducedSlot,
+        stepId: stepIdStr,
+        itemId: id,
+        status: "updated",
+      });
+    }
+
+    if (impact.affected.length === 0) {
+      sse.send({
+        type: "progress",
+        op: "phase2.item_impact",
+        status: "completed",
+        note:
+          "Change applied to the change log, but the analyzer determined no items need regeneration. The next regen (if any) will incorporate the change via change history.",
+      });
+      return;
+    }
+
+    sse.send({
+      type: "progress",
+      op: "phase2.item_impact",
+      status: "completed",
+      note: `Regenerating ${impact.affected.length} affected item${impact.affected.length === 1 ? "" : "s"}: ${impact.affected.join(", ")}. Unaffected items retained.`,
+    });
+
+    // Re-dispatch the stage. The fanout sees the now-missing items
+    // (we just cleared them from partialResults) and runs them in
+    // generation order, pausing on the first one. Items NOT in the
+    // affected set are still in partialResults and are skipped.
+    const refreshed = (await this.storage.getSession(session.id))!;
+    if (refreshed.pipelineId === PRD_PIPELINE_ID) {
+      await this.dispatchPrdStage(state.stepId, refreshed, sse, signal);
+    } else {
+      await runStepStage({
+        session: refreshed,
+        sse,
+        signal,
+        stepId: state.stepId,
+      });
+    }
   }
 
   // ---------------------------------------------------------------------
@@ -1040,6 +1287,26 @@ function emitMeta(sse: SSEWriter, session: Session): void {
     pipelineVersion: session.pipelineVersion ?? 1,
     pipelineId: session.pipelineId,
   });
+}
+
+/** Build a short item summary for the impact analyzer. itemId-only is
+ *  often enough (PRD's screen ids are descriptive); for workflows the
+ *  itemId is composite ("detail:<idx>:<name>") — strip the prefix so
+ *  the LLM sees the readable name. */
+function extractItemSummary(itemId: string, _payload?: unknown): string {
+  const workflowDetailMatch = itemId.match(/^detail:\d+:(.*)$/);
+  if (workflowDetailMatch) return workflowDetailMatch[1]!;
+  return itemId;
+}
+
+/** Map a step id to a short domain tag for the impact analyzer. PRD's
+ *  step ids are domain names already (workflow → workflows,
+ *  wireframeHtml → screens). Other pipelines fall through to the raw
+ *  step id, which is still useful grounding text. */
+function deriveDomain(stepId: string): string {
+  if (stepId === "workflow") return "workflows";
+  if (stepId === "wireframeHtml") return "screens";
+  return stepId;
 }
 
 function contractsMatch(session: Session, snapshot: SuspendedSnapshot): boolean {

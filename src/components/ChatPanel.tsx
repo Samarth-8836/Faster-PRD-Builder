@@ -45,11 +45,15 @@ export function ChatPanel() {
   const blocked = drift?.classification === "DRIFT";
   const previewPending = Boolean(pendingPreview);
   const inAnyReview = state?.kind === "review";
+  // M14.6: per-item review also counts as "review" for input/rollback
+  // purposes. The user types a change → impact analyzer regens
+  // affected items.
+  const inItemReview = state?.kind === "review:item";
   const isComplete = state?.kind === "complete";
   // Iteration on complete (M12.2): chat input + rollback are available
   // at `complete` so the user can request a new change. The change runs
   // through the same classifier + drift + preview-confirm flow.
-  const canRollback = inAnyReview || isComplete;
+  const canRollback = inAnyReview || inItemReview || isComplete;
 
   async function submit() {
     const trimmed = input.trim();
@@ -192,6 +196,9 @@ function computePlaceholder(args: {
     return (
       args.pipeline?.ui?.initialChatPlaceholder ?? "Type a one-line product idea"
     );
+  }
+  if (args.state?.kind === "review:item") {
+    return "Ask about this item or request a change. Affected items will be flagged and regenerated.";
   }
   if (args.state?.kind === "review") {
     const step = args.stepIndex.get(String(args.state.stepId));
