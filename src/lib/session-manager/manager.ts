@@ -141,6 +141,9 @@ interface ApproveInput {
   sessionId: string;
   sse: SSEWriter;
   signal?: AbortSignal;
+  /** M14: when present and the session is in `review:item`, marks the
+   *  item reviewed and resumes the paused fanout. */
+  itemId?: string;
 }
 
 interface ConfirmCascadeInput {
@@ -702,7 +705,7 @@ export class SessionManager {
   // Phase 2 approve — dispatches by current review step
   // ---------------------------------------------------------------------
   async approve(input: ApproveInput): Promise<void> {
-    const { sessionId, sse, signal } = input;
+    const { sessionId, sse, signal, itemId } = input;
     if (this.busy.has(sessionId)) throw new SessionBusyError(sessionId);
 
     this.busy.add(sessionId);
@@ -716,6 +719,15 @@ export class SessionManager {
       emitMeta(sse, session);
 
       const state = session.state;
+      // M14: item-level approve. Mark the just-reviewed item reviewed,
+      // emit a slot_item_marked event, and resume the paused fanout
+      // by re-dispatching the same step's stage runner. The stage
+      // runner reads itemReviewState and threads partial results
+      // back into engine.runStep automatically.
+      if (state.kind === "review:item") {
+        await this.handleItemApprove(session, state, sse, signal, itemId);
+        return;
+      }
       if (state.kind !== "review") {
         throw new WrongPhaseError(
           `Cannot approve from ${state.kind}; approval is only available from a review state`
@@ -825,6 +837,74 @@ export class SessionManager {
     throw new WrongPhaseError(
       `PRD pipeline has no stage runner wired for step "${id}"`
     );
+  }
+
+  /** M14: item-level approve. The session is in `review:item` for some
+   *  fanout substep that paused after producing an item. Mark the item
+   *  reviewed, emit a marked event, then re-dispatch the same step's
+   *  stage runner — the stage reads `itemReviewState` and threads the
+   *  partial fanout results back into `engine.runStep` so the runner
+   *  picks up at the next missing item (or finalizes if all items
+   *  are now in priorResults).
+   *
+   *  itemId is optional — if absent, defaults to `state.itemId` (the
+   *  currently-paused item). If present and mismatched, we still
+   *  approve the paused item but log a warning; this prevents UI
+   *  bugs where a stale itemId from a different request leaks through. */
+  private async handleItemApprove(
+    session: Session,
+    state: Extract<SessionLifecycle, { kind: "review:item" }>,
+    sse: SSEWriter,
+    signal: AbortSignal | undefined,
+    itemId: string | undefined
+  ): Promise<void> {
+    const stepIdStr = String(state.stepId);
+    if (itemId && itemId !== state.itemId) {
+      // eslint-disable-next-line no-console
+      console.warn(
+        `approve: itemId "${itemId}" doesn't match the paused item "${state.itemId}"; using the paused item`
+      );
+    }
+
+    const review = session.itemReviewState?.[stepIdStr];
+    if (!review) {
+      throw new WrongPhaseError(
+        `Cannot approve item — session is in review:item but has no itemReviewState for step "${stepIdStr}". This is a bug.`
+      );
+    }
+
+    // Mark the paused item reviewed.
+    const updatedReview = {
+      ...review,
+      reviewed: { ...review.reviewed, [state.itemId]: true },
+    };
+    await this.storage.setItemReviewState(
+      session.id,
+      stepIdStr,
+      updatedReview
+    );
+    sse.send({
+      type: "slot_item_marked",
+      slotId: pipelineFor(session).steps.find((s) => s.id === state.stepId)
+        ?.produces[0] as string,
+      stepId: stepIdStr,
+      itemId: state.itemId,
+      status: "reviewed",
+    });
+
+    // Re-dispatch the stage. The stage reads itemReviewState and
+    // resumes the engine's fanout from where it left off.
+    const refreshed = (await this.storage.getSession(session.id))!;
+    if (refreshed.pipelineId === PRD_PIPELINE_ID) {
+      await this.dispatchPrdStage(state.stepId, refreshed, sse, signal);
+    } else {
+      await runStepStage({
+        session: refreshed,
+        sse,
+        signal,
+        stepId: state.stepId,
+      });
+    }
   }
 
   // ---------------------------------------------------------------------

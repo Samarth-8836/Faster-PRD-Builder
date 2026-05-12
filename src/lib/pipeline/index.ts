@@ -15,6 +15,7 @@ export type {
   StepState,
   StepProgressEvent,
   RunStepArgs,
+  RunStepResult,
 } from "./engine";
 export {
   describe as describeLifecycle,

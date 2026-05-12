@@ -11,6 +11,12 @@ export const dynamic = "force-dynamic";
 
 interface ApproveBody {
   sessionId?: string;
+  /** M14: when present and the session is in `review:item` state, this
+   *  approves the named item and resumes the paused fanout to the next
+   *  item (or finalizes the step if it was the last). When absent OR
+   *  the session is in `review` (step-level), behaves as the existing
+   *  step-level approve. */
+  itemId?: string;
 }
 
 export async function POST(req: NextRequest) {
@@ -24,12 +30,13 @@ export async function POST(req: NextRequest) {
     return Response.json({ error: "sessionId is required" }, { status: 400 });
   }
   const sessionId = body.sessionId;
+  const itemId = body.itemId;
 
   const manager = getSessionManager();
 
   return makeSSEResponse(async (sse) => {
     try {
-      await manager.approve({ sessionId, sse, signal: req.signal });
+      await manager.approve({ sessionId, sse, signal: req.signal, itemId });
     } catch (err: unknown) {
       if (err instanceof SessionBusyError) sse.error(err.message, err.code);
       else if (err instanceof WrongPhaseError) sse.error(err.message, err.code);

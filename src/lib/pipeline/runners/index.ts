@@ -1,3 +1,3 @@
 export { runSingle } from "./single.ts";
-export { runFanout } from "./fanout.ts";
-export { runCompose } from "./compose.ts";
+export { runFanout, type FanoutResult } from "./fanout.ts";
+export { runCompose, type ComposeResult } from "./compose.ts";

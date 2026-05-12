@@ -31,6 +31,7 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import type { SlotPayload, StepConfig, StepId } from "@/lib/pipeline/types";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
+import { persistAndEmitPause } from "./item-review";
 
 export interface StageRunInput {
   session: Session;
@@ -94,7 +95,17 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
       const compressedSession = await ensureChangeLogCompressed(sessionId);
       const changeHistory = changeLogWindowFor(compressedSession);
 
-      const out = await engine.runStep({
+      // Resume context for itemReview-paused fanouts (M14): if the prior
+      // run paused mid-fanout and the user just approved an item, the
+      // engine needs the partial item results + prior-substep results to
+      // pick up where it left off. Only present on the first iteration
+      // of this loop — subsequent steps in an auto-chain start fresh.
+      const itemReview =
+        currentStepId === stepId
+          ? compressedSession.itemReviewState?.[String(currentStepId)]
+          : undefined;
+
+      const result = await engine.runStep({
         stepId: currentStepId,
         sessionId,
         inputs: compressedSession.slots,
@@ -102,7 +113,12 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
         changeHistory,
         feedback: currentStepId === stepId ? feedback : undefined,
         target: currentStepId === stepId ? target : undefined,
-        priorResults: currentStepId === stepId ? priorResults : undefined,
+        priorResults:
+          currentStepId === stepId
+            ? (priorResults ?? itemReview?.partialResults)
+            : undefined,
+        subResults:
+          currentStepId === stepId ? itemReview?.priorSubResults : undefined,
         signal,
         onProgress: (event) => {
           if (event.kind === "substep") {
@@ -114,15 +130,44 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
             });
           }
           if (event.kind === "fanout_item") {
+            // Existing legacy progress event for step-level UI hooks.
             sse.send({
               type: "progress",
               op: `${pipeline.id}.${String(currentStepId)}.item`,
               status: event.status,
               note: `${event.itemId}${event.note ? ` — ${event.note}` : ""}`,
             });
+            // M14: also emit per-item progress so the bottom-tab UI can
+            // render a per-item spinner/badge without parsing legacy
+            // op strings.
+            sse.send({
+              type: "slot_item_progress",
+              slotId: String(step.produces[0]),
+              stepId: String(currentStepId),
+              subStepId: event.substepId,
+              itemId: event.itemId,
+              status: event.status,
+              note: event.note,
+            });
           }
         },
       });
+
+      // M14: itemReview-paused fanout — persist partial state, emit
+      // slot_item_ready, transition to review:item, return.
+      if (result.kind === "paused") {
+        await persistAndEmitPause({
+          sessionId,
+          slotId: String(step.produces[0]),
+          result,
+          sse,
+          existingReviewed: itemReview?.reviewed,
+          existingNeedsReReview: itemReview?.needsReReview,
+        });
+        return;
+      }
+
+      const out = result.outputs;
 
       // Persist every produced slot. fireDiffSummary attaches a 1-2
       // sentence summary to the most-recent ChangeLogEntry so the History
@@ -143,6 +188,16 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
           before,
           after,
         });
+      }
+
+      // M14: clear any per-item review state for this step now that the
+      // fanout has fully reduced into its slot payload.
+      if (compressedSession.itemReviewState?.[String(currentStepId)]) {
+        await storage.setItemReviewState(
+          sessionId,
+          String(currentStepId),
+          null
+        );
       }
 
       sse.send({

@@ -183,8 +183,16 @@ export class PipelineEngine {
    * Progress is reported via `onProgress` (substep/fanout-item granularity).
    * The default `__default__` slot key returned by SingleRunners that don't
    * specify `format` is remapped to the step's `produces[0]`.
+   *
+   * M14: when a fanout substep with `itemReview: true` pauses after an
+   * item, this method returns a `paused` result instead of `completed`.
+   * The caller (manager / generic-stage) persists the paused state into
+   * `Session.itemReviewState`, emits a `slot_item_ready` SSE, and
+   * transitions lifecycle to `review:item`. On the user's next approve,
+   * the caller re-invokes `runStep` with `priorResults` / `subResults`
+   * threaded back from the persisted state.
    */
-  async runStep(args: RunStepArgs): Promise<Record<DocSlotId, SlotPayload>> {
+  async runStep(args: RunStepArgs): Promise<RunStepResult> {
     const step = this.requireStep(args.stepId);
     const ctx: StepContext = {
       sessionId: args.sessionId,
@@ -192,6 +200,7 @@ export class PipelineEngine {
       feedback: args.feedback,
       target: args.target ?? args.onlyItemId,
       priorResults: args.priorResults,
+      subResults: args.subResults,
       priorOutputs: args.priorOutputs,
       changeHistory: args.changeHistory,
     };
@@ -202,9 +211,8 @@ export class PipelineEngine {
 
     const role = step.modelRole;
 
-    let raw: Record<string, SlotPayload>;
     if (step.runner.kind === "single") {
-      raw = await runSingle({
+      const raw = await runSingle({
         runner: step.runner,
         ctx,
         signal: args.signal,
@@ -212,8 +220,14 @@ export class PipelineEngine {
         onDelta: args.onDelta,
         onRetry: args.onRetry,
       });
-    } else if (step.runner.kind === "fanout") {
-      raw = await runFanout({
+      return {
+        kind: "completed",
+        outputs: remapToProducedSlots(step, raw),
+      };
+    }
+
+    if (step.runner.kind === "fanout") {
+      const result = await runFanout({
         runner: step.runner,
         ctx,
         signal: args.signal,
@@ -229,33 +243,64 @@ export class PipelineEngine {
         onlyItemId: args.onlyItemId,
         priorResults: args.priorResults,
       });
-    } else {
-      raw = await runCompose({
-        runner: step.runner,
-        ctx,
-        signal: args.signal,
-        role,
-        onSubstep: (substepId, status, note) =>
-          args.onProgress?.({
-            kind: "substep",
-            stepId: args.stepId,
-            substepId,
-            status,
-            note,
-          }),
-        onFanoutItem: (substepId, itemId, status, note) =>
-          args.onProgress?.({
-            kind: "fanout_item",
-            stepId: args.stepId,
-            substepId,
-            itemId,
-            status,
-            note,
-          }),
-      });
+      if (result.kind === "paused") {
+        return {
+          kind: "paused",
+          stepId: args.stepId,
+          itemId: result.itemId,
+          itemIndex: result.itemIndex,
+          total: result.total,
+          partialResults: result.partialResults,
+          generationOrder: result.generationOrder,
+        };
+      }
+      return {
+        kind: "completed",
+        outputs: remapToProducedSlots(step, result.slots),
+      };
     }
 
-    return remapToProducedSlots(step, raw);
+    // compose
+    const result = await runCompose({
+      runner: step.runner,
+      ctx,
+      signal: args.signal,
+      role,
+      onSubstep: (substepId, status, note) =>
+        args.onProgress?.({
+          kind: "substep",
+          stepId: args.stepId,
+          substepId,
+          status,
+          note,
+        }),
+      onFanoutItem: (substepId, itemId, status, note) =>
+        args.onProgress?.({
+          kind: "fanout_item",
+          stepId: args.stepId,
+          substepId,
+          itemId,
+          status,
+          note,
+        }),
+    });
+    if (result.kind === "paused") {
+      return {
+        kind: "paused",
+        stepId: args.stepId,
+        subStepId: result.subStepId,
+        itemId: result.itemId,
+        itemIndex: result.itemIndex,
+        total: result.total,
+        partialResults: result.partialResults,
+        generationOrder: result.generationOrder,
+        priorSubResults: result.priorSubResults,
+      };
+    }
+    return {
+      kind: "completed",
+      outputs: remapToProducedSlots(step, result.slots),
+    };
   }
 
   async approveCurrentReview(_args: unknown): Promise<void> {
@@ -323,6 +368,11 @@ export interface RunStepArgs {
    *  honored when the step's runner is `kind: "fanout"`. */
   onlyItemId?: string;
   priorResults?: Record<string, unknown>;
+  /** M14: when resuming a compose runner that paused mid-substep, the
+   *  parsed values of substeps completed before the pause. Threaded
+   *  into `ctx.subResults`. The compose loop skips substeps already
+   *  in this map. */
+  subResults?: Record<string, unknown>;
   /** Slot id -> the prior version of that slot, captured by the cascade
    *  dispatcher before clearing. Forwarded to `StepContext.priorOutputs`
    *  so step builders can preserve user-driven customizations. */
@@ -332,6 +382,33 @@ export interface RunStepArgs {
    *  `<change_history>` in the prompt. */
   changeHistory?: ChangeHistoryWindow;
 }
+
+/** Discriminated result of `engine.runStep`. Bridges the compose/fanout
+ *  paused state up to the caller (manager / generic-stage), which is
+ *  responsible for persisting `Session.itemReviewState`, emitting
+ *  `slot_item_ready` / `state` events, and transitioning lifecycle to
+ *  `review:item`. */
+export type RunStepResult =
+  | {
+      kind: "completed";
+      outputs: Record<DocSlotId, SlotPayload>;
+    }
+  | {
+      kind: "paused";
+      stepId: StepId;
+      /** Compose substep id when the pause is inside a compose runner.
+       *  Undefined for bare fanout steps. */
+      subStepId?: string;
+      itemId: string;
+      itemIndex: number;
+      total: number;
+      partialResults: Record<string, unknown>;
+      generationOrder: string[];
+      /** Compose substep id -> parsed value, for substeps completed
+       *  before the paused one. Threaded back via
+       *  `RunStepArgs.subResults` on resume. */
+      priorSubResults?: Record<string, unknown>;
+    };
 
 function remapToProducedSlots(
   step: StepConfig,

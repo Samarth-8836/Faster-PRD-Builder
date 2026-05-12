@@ -2,6 +2,14 @@
  * FanoutRunner — derive an iterable from upstream outputs, run a prompt
  * over each item with bounded concurrency, then reduce results into slot
  * payloads.
+ *
+ * M14: when `runner.itemReview === true`, the runner switches to a
+ * sequential pause-on-item loop. After producing each item it returns a
+ * `paused` result; the engine surfaces a `slot_item_ready` SSE event,
+ * persists the partial results into `Session.itemReviewState`, and
+ * transitions lifecycle to `review:item`. On approve, the engine
+ * re-enters with `priorResults` populated and the loop picks up at the
+ * next missing item.
  */
 
 import { executeDAG } from "@/lib/dag";
@@ -26,22 +34,65 @@ export interface FanoutRunArgs {
   /** When set, regenerate only the matching item id (sub-target case).
    *  The other items reuse the previous results passed via `priorResults`. */
   onlyItemId?: string;
-  /** Prior parsed results keyed by itemId, used when `onlyItemId` is set
-   *  so unchanged items are preserved without re-running. */
+  /** Prior parsed results keyed by itemId. Two semantics depending on
+   *  the mode:
+   *   - With `onlyItemId` set (single-item regen): unchanged items reuse
+   *     these values without re-running.
+   *   - With `runner.itemReview === true` (M14 pause-on-item): the
+   *     runner skips items present in this map and resumes at the next
+   *     missing one. */
   priorResults?: Record<string, unknown>;
   /** Pipeline-step's modelRole (forwarded from engine.runStep). */
   role?: ModelRole;
 }
 
-export async function runFanout(
-  args: FanoutRunArgs
-): Promise<Record<string, SlotPayload>> {
+/** Discriminated result. The engine bridges these into either slot
+ *  persistence (completed) or a `review:item` lifecycle transition
+ *  (paused). */
+export type FanoutResult =
+  | { kind: "completed"; slots: Record<string, SlotPayload> }
+  | {
+      kind: "paused";
+      itemId: string;
+      itemIndex: number;
+      total: number;
+      /** All completed item results keyed by itemId, including the
+       *  item that just finished. Engine writes this to
+       *  `itemReviewState[stepId].partialResults` and threads it back
+       *  in via `priorResults` on resume. */
+      partialResults: Record<string, unknown>;
+      /** itemIds in stable generation order (the items() output's
+       *  index order). Engine writes this to
+       *  `itemReviewState[stepId].generationOrder` for the UI to
+       *  render bottom-tabs. */
+      generationOrder: string[];
+    };
+
+export async function runFanout(args: FanoutRunArgs): Promise<FanoutResult> {
   const { runner, ctx, signal, onProgress, onlyItemId, priorResults, role } = args;
   const prompt = getPrompt(runner.prompt);
   const fewShot = prompt.fewShot ?? [];
 
   const items = runner.items(ctx);
   const itemIds = items.map((item, idx) => runner.itemId(item, idx));
+
+  // M14: itemReview path. Only enabled when no single-item regen target
+  // is set — `onlyItemId` short-circuits to the existing concurrent path
+  // since impact analyzers (M14.6) explicitly target one item.
+  if (runner.itemReview && !onlyItemId) {
+    return runItemReviewLoop({
+      runner,
+      ctx,
+      items,
+      itemIds,
+      prompt,
+      fewShot,
+      signal,
+      onProgress,
+      priorResults,
+      role,
+    });
+  }
 
   const concurrency = runner.concurrency ?? 1;
 
@@ -96,5 +147,84 @@ export async function runFanout(
     ordered.push(r.value);
   }
 
-  return runner.reduce(items, ordered, ctx);
+  return { kind: "completed", slots: runner.reduce(items, ordered, ctx) };
+}
+
+interface ItemReviewLoopArgs {
+  runner: FanoutRunner;
+  ctx: StepContext;
+  items: readonly unknown[];
+  itemIds: string[];
+  prompt: ReturnType<typeof getPrompt>;
+  fewShot: readonly { user: string; assistant: string }[];
+  signal?: AbortSignal;
+  onProgress?: FanoutRunArgs["onProgress"];
+  priorResults?: Record<string, unknown>;
+  role?: ModelRole;
+}
+
+async function runItemReviewLoop(
+  args: ItemReviewLoopArgs
+): Promise<FanoutResult> {
+  const {
+    runner,
+    ctx,
+    items,
+    itemIds,
+    prompt,
+    fewShot,
+    signal,
+    onProgress,
+    priorResults,
+    role,
+  } = args;
+
+  const partialResults: Record<string, unknown> = { ...(priorResults ?? {}) };
+  const generationOrder = [...itemIds];
+
+  for (let i = 0; i < items.length; i++) {
+    const id = itemIds[i]!;
+    if (partialResults[id] !== undefined) continue; // already done
+
+    onProgress?.(id, "started");
+    try {
+      const userMessage = runner.buildUserMessage(ctx, items[i], i);
+      const { value } = await execute({
+        system: prompt.system,
+        messages: [
+          ...fewShot.flatMap((ex) => [
+            { role: "user" as const, content: ex.user },
+            { role: "assistant" as const, content: ex.assistant },
+          ]),
+          { role: "user" as const, content: userMessage },
+        ],
+        parser: runner.parser,
+        correctiveHint: prompt.correctiveHint,
+        signal,
+        role,
+        maxAttempts: runner.maxAttempts ?? 2,
+      });
+      partialResults[id] = value;
+      onProgress?.(id, "completed");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onProgress?.(id, "failed", msg);
+      throw err;
+    }
+
+    // Pause after each item — the engine will surface the item via SSE,
+    // persist the partial state, and transition to review:item.
+    return {
+      kind: "paused",
+      itemId: id,
+      itemIndex: i,
+      total: items.length,
+      partialResults,
+      generationOrder,
+    };
+  }
+
+  // Resume case: every item already in priorResults — finalize.
+  const ordered = itemIds.map((id) => partialResults[id]);
+  return { kind: "completed", slots: runner.reduce(items, ordered, ctx) };
 }

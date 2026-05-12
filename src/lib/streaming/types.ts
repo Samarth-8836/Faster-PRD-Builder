@@ -30,6 +30,44 @@ export type StreamEvent =
   | { type: "slot"; slotId: string; payload: SlotPayload }
   /** Slot was discarded (e.g. cascade rewound past it). */
   | { type: "slot_cleared"; slotId: string }
+  /** A fanout substep with itemReview=true just produced item N of M.
+   *  The client surfaces this in the bottom-50% per-item tab strip
+   *  (M14.2+). `payload` is the item's parsed result — runner-specific
+   *  (HTML string for screen mockups, parsed workflow object for
+   *  workflows, etc.). Engine emits one of these per item as the
+   *  fanout walks through items. */
+  | {
+      type: "slot_item_ready";
+      slotId: string;
+      stepId: string;
+      subStepId?: string;
+      itemId: string;
+      itemIndex: number;
+      total: number;
+      payload: unknown;
+    }
+  /** Per-item lifecycle progress for the active fanout step. Distinct
+   *  from the existing `progress` event so the UI can surface item-level
+   *  spinners without coupling to the legacy step-level progress vocab. */
+  | {
+      type: "slot_item_progress";
+      slotId: string;
+      stepId: string;
+      subStepId?: string;
+      itemId: string;
+      status: "queued" | "started" | "completed" | "failed";
+      note?: string;
+    }
+  /** A per-item review-state badge changed (reviewed / needs re-review /
+   *  updated by impact analyzer). Used by M14.6 mostly; M14.1 emits
+   *  the `reviewed` variant when the user approves an item. */
+  | {
+      type: "slot_item_marked";
+      slotId: string;
+      stepId: string;
+      itemId: string;
+      status: "reviewed" | "needs_re_review" | "updated";
+    }
   /** Lifecycle state changed (replaces the old `phase` event). */
   | { type: "state"; state: SessionLifecycle }
   | {

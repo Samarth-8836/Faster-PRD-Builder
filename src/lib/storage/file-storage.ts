@@ -10,6 +10,7 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import {
   type ChatMessage,
   type IStorage,
+  type ItemReviewState,
   type Session,
   type SessionSummary,
   type SuspendedSnapshot,
@@ -327,6 +328,30 @@ export class FileStorage implements IStorage {
     const session = await this.requireSession(id);
     if (snapshot === null) delete session.suspended;
     else session.suspended = snapshot;
+    session.updatedAt = new Date().toISOString();
+    await this.writeSession(session);
+    return session;
+  }
+
+  async setItemReviewState(
+    id: string,
+    stepId: string,
+    state: ItemReviewState | null
+  ): Promise<Session> {
+    const session = await this.requireSession(id);
+    if (state === null) {
+      if (session.itemReviewState && stepId in session.itemReviewState) {
+        delete session.itemReviewState[stepId];
+        if (Object.keys(session.itemReviewState).length === 0) {
+          delete session.itemReviewState;
+        }
+        session.updatedAt = new Date().toISOString();
+        await this.writeSession(session);
+      }
+      return session;
+    }
+    if (!session.itemReviewState) session.itemReviewState = {};
+    session.itemReviewState[stepId] = state;
     session.updatedAt = new Date().toISOString();
     await this.writeSession(session);
     return session;

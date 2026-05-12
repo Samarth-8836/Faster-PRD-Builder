@@ -14,6 +14,7 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import type { SlotPayload } from "@/lib/pipeline/types";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
+import { persistAndEmitPause } from "./item-review";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -71,7 +72,7 @@ export async function runWireframeStage(
       status: "started",
       note: "Generating realistic sample data",
     });
-    const dataOut = await engine.runStep({
+    const dataResult = await engine.runStep({
       stepId: PRD_STEP_IDS.wireframeData,
       sessionId,
       inputs: compressedSession.slots,
@@ -79,6 +80,12 @@ export async function runWireframeStage(
       changeHistory,
       signal,
     });
+    if (dataResult.kind !== "completed") {
+      throw new Error(
+        "wireframeData step is a single runner; it cannot pause for itemReview"
+      );
+    }
+    const dataOut = dataResult.outputs;
     const dataPayload = requireJson(dataOut, PRD_SLOT_IDS.wireframeData);
     const dataKeyCount = Object.keys(
       dataPayload.data as Record<string, unknown>
@@ -128,12 +135,17 @@ export async function runWireframeStage(
       status: "started",
       note: "Building index.html",
     });
-    const htmlOut = await engine.runStep({
+    const htmlItemReview =
+      compressedSession.itemReviewState?.[String(PRD_STEP_IDS.wireframeHtml)];
+
+    const htmlResult = await engine.runStep({
       stepId: PRD_STEP_IDS.wireframeHtml,
       sessionId,
       inputs: { ...compressedSession.slots, ...dataOut },
       priorOutputs: compressedSession.regenContext,
       changeHistory,
+      priorResults: htmlItemReview?.partialResults,
+      subResults: htmlItemReview?.priorSubResults,
       signal,
       onProgress: (event) => {
         if (event.kind === "substep") {
@@ -171,9 +183,33 @@ export async function runWireframeStage(
               note: `${screensCompleted}/${screensTotal} screens rendered`,
             });
           }
+          // M14: per-item progress for the bottom-tab UI.
+          sse.send({
+            type: "slot_item_progress",
+            slotId: String(PRD_SLOT_IDS.wireframeFiles),
+            stepId: String(PRD_STEP_IDS.wireframeHtml),
+            subStepId: event.substepId,
+            itemId: event.itemId,
+            status: event.status,
+            note: event.note,
+          });
         }
       },
     });
+
+    if (htmlResult.kind === "paused") {
+      await persistAndEmitPause({
+        sessionId,
+        slotId: String(PRD_SLOT_IDS.wireframeFiles),
+        result: htmlResult,
+        sse,
+        existingReviewed: htmlItemReview?.reviewed,
+        existingNeedsReReview: htmlItemReview?.needsReReview,
+      });
+      return;
+    }
+
+    const htmlOut = htmlResult.outputs;
 
     sse.send({
       type: "progress",
@@ -203,6 +239,15 @@ export async function runWireframeStage(
       before: beforeFiles,
       after: newFiles,
     });
+
+    // M14: clear per-item state now that wireframeHtml has reduced.
+    if (htmlItemReview) {
+      await storage.setItemReviewState(
+        sessionId,
+        String(PRD_STEP_IDS.wireframeHtml),
+        null
+      );
+    }
 
     const reviewState: SessionLifecycle = {
       kind: "review",

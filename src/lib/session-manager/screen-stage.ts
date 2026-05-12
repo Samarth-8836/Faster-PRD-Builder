@@ -80,7 +80,7 @@ export async function runScreenStage(
       note: "Deriving screens",
     });
 
-    const out = await engine.runStep({
+    const result = await engine.runStep({
       stepId: PRD_STEP_IDS.screen,
       sessionId,
       inputs: compressedSession.slots,
@@ -134,6 +134,13 @@ export async function runScreenStage(
       },
     });
 
+    if (result.kind !== "completed") {
+      // Screen step has no itemReview substep; this branch is defensive.
+      throw new Error(
+        `screen step returned unexpected ${result.kind}; itemReview is not enabled here`
+      );
+    }
+    const out = result.outputs;
     const slotId = PRD_SLOT_IDS.screenInventory;
     const payload = requireMarkdown(out, slotId);
     const before = compressedSession.regenContext?.[slotId];

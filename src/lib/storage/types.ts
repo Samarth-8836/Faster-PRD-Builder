@@ -83,9 +83,46 @@ export interface Session {
   /** Rolling summary of changeLog entries that have aged out of the
    *  verbatim window. Same lifecycle as `changeLog` (cleared on rollback). */
   changeLogSummary?: string;
+  /** Per-step per-item review state. Populated when a fanout substep with
+   *  `itemReview: true` (M14) pauses between items. Tracks generation
+   *  order, the partial parsed results, and the user's per-item review
+   *  flags. Cleared when the step's outer review gate is approved (the
+   *  fanout has fully reduced into its slot payload by then).
+   *
+   *  Non-itemReview steps never write to this map; absent stepId =
+   *  no per-item state for that step. */
+  itemReviewState?: Record<string /* stepId */, ItemReviewState>;
   /** Snapshot saved when the user rolls back from a Phase 2 review back to
    *  Phase 1. Restored if the user re-validates with an unchanged contract. */
   suspended?: SuspendedSnapshot;
+}
+
+/** Per-step per-item review state for fanout substeps with itemReview=true.
+ *  Persisted in `Session.itemReviewState[stepId]`. */
+export interface ItemReviewState {
+  /** itemId -> true once user clicks "Mark reviewed" (or per-item approve). */
+  reviewed: Record<string, boolean>;
+  /** itemId -> true when the M14.6 impact analyzer regenerates a
+   *  previously-reviewed item; the user must re-review. */
+  needsReReview: Record<string, boolean>;
+  /** Stable order of itemIds, matching the fanout's items() output order
+   *  at the time of generation. Used by the UI to render bottom-tab
+   *  strips and by the engine to know which item comes next. */
+  generationOrder: string[];
+  /** Parsed item results, keyed by itemId. The engine threads this back
+   *  in via `priorResults` when resuming the paused fanout — items in
+   *  this map are skipped on resume; the runner picks up at the next
+   *  missing item. Cleared when the step finalizes (whole fanout
+   *  reduced into a slot). */
+  partialResults: Record<string, unknown>;
+  /** For compose runners with multiple substeps, which substep id is
+   *  paused. Undefined for bare fanout steps. */
+  pausedSubStepId?: string;
+  /** For compose runners: parsed values of substeps completed BEFORE
+   *  the paused substep. Threaded back into the compose runner on
+   *  resume so prior substeps don't re-run. e.g., wireframeHtml's
+   *  "shell" substep result while "screens" is mid-pause. */
+  priorSubResults?: Record<string, unknown>;
 }
 
 /**
@@ -189,5 +226,13 @@ export interface IStorage {
   setSuspendedSnapshot(
     id: string,
     snapshot: SuspendedSnapshot | null
+  ): Promise<Session>;
+  /** M14: Replace the per-step item-review state. Pass null to clear
+   *  it (used when the step's outer review gate is approved and the
+   *  fanout has fully reduced into its slot). */
+  setItemReviewState(
+    id: string,
+    stepId: string,
+    state: ItemReviewState | null
   ): Promise<Session>;
 }

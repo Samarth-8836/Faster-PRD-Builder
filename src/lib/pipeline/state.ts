@@ -15,6 +15,22 @@ export type SessionLifecycle =
   | { kind: "phase1_complete" }
   | { kind: "running"; stepId: StepId }
   | { kind: "review"; stepId: StepId }
+  /** M14: a fanout substep with `itemReview: true` paused after
+   *  producing the item identified by itemId. The user reviews the
+   *  item, then approves to advance to the next item. After the last
+   *  item is approved the compose/fanout reduces and the lifecycle
+   *  moves to either `review:stepId` (the outer step's gate) or the
+   *  next runnable step. */
+  | {
+      kind: "review:item";
+      stepId: StepId;
+      /** Substep id within a compose runner. Undefined for a bare
+       *  fanout step. */
+      subStepId?: string;
+      itemId: string;
+      itemIndex: number;
+      total: number;
+    }
   | { kind: "complete" };
 
 export class LifecycleTransitionError extends Error {
@@ -39,6 +55,8 @@ export function describe(state: SessionLifecycle): string {
       return `Running: ${state.stepId}`;
     case "review":
       return `Review: ${state.stepId}`;
+    case "review:item":
+      return `Review item ${state.itemIndex + 1}/${state.total} (${state.itemId}) of ${state.stepId}`;
     case "complete":
       return "Complete";
   }
@@ -73,12 +91,14 @@ export function canTransition(
       );
     case "running":
       // running -> review (same step, gate=review)
+      // running -> review:item (same step, fanout substep paused on item)
       // running -> running (next step, gate=auto)
       // running -> complete (gate=terminal)
       // running -> phase1 (failure rollback) handled above
       // running -> phase1_complete (initial-step failure rollback)
       if (to.kind === "phase1_complete") return true;
       if (to.kind === "review" && to.stepId === from.stepId) return true;
+      if (to.kind === "review:item" && to.stepId === from.stepId) return true;
       if (to.kind === "running") return isReachableNext(from.stepId, to.stepId, config);
       if (to.kind === "complete") return true;
       return false;
@@ -87,6 +107,17 @@ export function canTransition(
       // review -> complete (approve from terminal-ish step)
       // review -> phase1 (rollback) handled above
       if (to.kind === "running") return true; // engine arbitrates which step
+      if (to.kind === "complete") return true;
+      return false;
+    case "review:item":
+      // review:item -> review:item (next item in the same fanout)
+      // review:item -> running (last item approved, fanout reduces, engine
+      //                arbitrates next step)
+      // review:item -> review (last item approved AND outer step's gate=review)
+      // review:item -> phase1 (rollback) handled above
+      if (to.kind === "review:item" && to.stepId === from.stepId) return true;
+      if (to.kind === "running") return true;
+      if (to.kind === "review") return true;
       if (to.kind === "complete") return true;
       return false;
     case "complete":

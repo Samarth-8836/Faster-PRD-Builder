@@ -13,6 +13,7 @@ import { requireMarkdown } from "@/lib/pipeline/slots";
 import type { SessionLifecycle } from "@/lib/pipeline/state";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
+import { persistAndEmitPause } from "./item-review";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -86,13 +87,18 @@ export async function runWorkflowStage(
       note: "Identifying workflows",
     });
 
-    const out = await engine.runStep({
+    const itemReview =
+      compressedSession.itemReviewState?.[String(PRD_STEP_IDS.workflow)];
+
+    const result = await engine.runStep({
       stepId: PRD_STEP_IDS.workflow,
       sessionId,
       inputs: compressedSession.slots,
       priorOutputs: compressedSession.regenContext,
       changeHistory,
       feedback,
+      priorResults: itemReview?.partialResults,
+      subResults: itemReview?.priorSubResults,
       signal,
       onProgress: (event) => {
         if (event.kind === "substep") {
@@ -134,10 +140,34 @@ export async function runWorkflowStage(
             });
             stubsCount = detailTotal;
           }
+          // M14: per-item progress for the bottom-tab UI.
+          sse.send({
+            type: "slot_item_progress",
+            slotId: String(PRD_SLOT_IDS.workflowMap),
+            stepId: String(PRD_STEP_IDS.workflow),
+            subStepId: event.substepId,
+            itemId: event.itemId,
+            status: event.status,
+            note: event.note,
+          });
         }
       },
     });
 
+    // M14: itemReview pause path — persist + emit + early return.
+    if (result.kind === "paused") {
+      await persistAndEmitPause({
+        sessionId,
+        slotId: String(PRD_SLOT_IDS.workflowMap),
+        result,
+        sse,
+        existingReviewed: itemReview?.reviewed,
+        existingNeedsReReview: itemReview?.needsReReview,
+      });
+      return;
+    }
+
+    const out = result.outputs;
     const slotId = PRD_SLOT_IDS.workflowMap;
     const payload = requireMarkdown(out, slotId);
     const before = compressedSession.regenContext?.[slotId];
@@ -161,6 +191,15 @@ export async function runWorkflowStage(
       status: "completed",
       note: "Workflow Map generated",
     });
+
+    // M14: clear per-item state now that the workflow step has reduced.
+    if (itemReview) {
+      await storage.setItemReviewState(
+        sessionId,
+        String(PRD_STEP_IDS.workflow),
+        null
+      );
+    }
 
     const reviewState: SessionLifecycle = {
       kind: "review",

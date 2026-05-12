@@ -2,6 +2,13 @@
  * ComposeRunner — sequential substeps with shared `subResults` accumulator,
  * then a final reduce into slot payloads. Each substep can be a single
  * prompt or a fanout.
+ *
+ * M14: when a fanout substep declares `itemReview: true`, the substep
+ * pauses after each item and the compose runner bubbles a paused result
+ * up to the engine. On resume, the engine threads the prior substep
+ * results back via `ctx.subResults` and the partial fanout results via
+ * `ctx.priorResults`; substeps already in `ctx.subResults` are skipped
+ * and the paused fanout substep picks up at the next missing item.
  */
 
 import { executeDAG } from "@/lib/dag";
@@ -9,6 +16,7 @@ import { execute } from "@/lib/operations/executor";
 import { getPrompt } from "@/lib/prompts";
 import type { ModelRole } from "@/lib/llm/config";
 import type {
+  ComposeFanoutSubstep,
   ComposeRunner,
   ComposeSubstep,
   SlotPayload,
@@ -34,19 +42,70 @@ export interface ComposeRunArgs {
   role?: ModelRole;
 }
 
-export async function runCompose(
-  args: ComposeRunArgs
-): Promise<Record<string, SlotPayload>> {
+/** Discriminated result so the engine can either persist completed slots
+ *  or transition to `review:item`. */
+export type ComposeResult =
+  | { kind: "completed"; slots: Record<string, SlotPayload> }
+  | {
+      kind: "paused";
+      subStepId: string;
+      itemId: string;
+      itemIndex: number;
+      total: number;
+      partialResults: Record<string, unknown>;
+      generationOrder: string[];
+      /** subResults of substeps completed BEFORE the paused one. The
+       *  engine writes this into `itemReviewState[stepId].priorSubResults`
+       *  and threads it back via `ctx.subResults` on resume. */
+      priorSubResults: Record<string, unknown>;
+    };
+
+export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
   const { runner, ctx, signal, onSubstep, onFanoutItem, role } = args;
   const subResults: Record<string, unknown> = { ...(ctx.subResults ?? {}) };
 
   for (const substep of runner.substeps) {
+    // Resume case: substep already has a parsed result from a prior
+    // request (engine threaded `priorSubResults` back in via ctx.subResults).
+    if (subResults[substep.id] !== undefined) {
+      onSubstep?.(substep.id, "skipped");
+      continue;
+    }
+
     if (substep.kind === "single" && substep.skipIf?.(subResults, ctx)) {
       onSubstep?.(substep.id, "skipped");
       continue;
     }
+
     onSubstep?.(substep.id, "started");
     try {
+      // Fanout substep with itemReview: pause-on-item path.
+      if (substep.kind === "fanout" && substep.itemReview) {
+        const result = await runItemReviewSubstep(substep, ctx, subResults, {
+          signal,
+          role,
+          onFanoutItem: (itemId, status, note) =>
+            onFanoutItem?.(substep.id, itemId, status, note),
+        });
+        if (result.kind === "paused") {
+          // Note: do NOT mark the substep as completed; it isn't.
+          return {
+            kind: "paused",
+            subStepId: substep.id,
+            itemId: result.itemId,
+            itemIndex: result.itemIndex,
+            total: result.total,
+            partialResults: result.partialResults,
+            generationOrder: result.generationOrder,
+            priorSubResults: { ...subResults },
+          };
+        }
+        subResults[substep.id] = result.value;
+        onSubstep?.(substep.id, "completed");
+        continue;
+      }
+
+      // Existing path: single or non-itemReview fanout.
       const value = await runSubstep(substep, ctx, subResults, {
         signal,
         role,
@@ -62,7 +121,10 @@ export async function runCompose(
     }
   }
 
-  return runner.reduce(subResults, { ...ctx, subResults });
+  return {
+    kind: "completed",
+    slots: runner.reduce(subResults, { ...ctx, subResults }),
+  };
 }
 
 async function runSubstep(
@@ -102,7 +164,8 @@ async function runSubstep(
     return value;
   }
 
-  // fanout substep
+  // fanout substep (no itemReview path — that branch is handled in the
+  // outer loop so it can return a paused ComposeResult).
   const items = substep.items(ctx, subResults);
   const itemIds = items.map((item, idx) => substep.itemId(item, idx));
   const concurrency = substep.concurrency ?? 1;
@@ -169,4 +232,93 @@ async function runSubstep(
     ordered.push(r.value);
   }
   return substep.reduce(items, ordered);
+}
+
+/** Result of an itemReview-mode fanout substep — either fully completed
+ *  (returns the substep's reduced value) or paused mid-walk. */
+type ItemReviewSubstepResult =
+  | { kind: "completed"; value: unknown }
+  | {
+      kind: "paused";
+      itemId: string;
+      itemIndex: number;
+      total: number;
+      partialResults: Record<string, unknown>;
+      generationOrder: string[];
+    };
+
+async function runItemReviewSubstep(
+  substep: ComposeFanoutSubstep,
+  ctx: StepContext,
+  subResults: Record<string, unknown>,
+  opts: {
+    signal?: AbortSignal;
+    role?: ModelRole;
+    onFanoutItem?: (
+      itemId: string,
+      status: "started" | "completed" | "failed",
+      note?: string
+    ) => void;
+  }
+): Promise<ItemReviewSubstepResult> {
+  const prompt = getPrompt(substep.prompt);
+  const fewShot = prompt.fewShot ?? [];
+
+  const items = substep.items(ctx, subResults);
+  const itemIds = items.map((item, idx) => substep.itemId(item, idx));
+
+  // Resume: ctx.priorResults carries items already done from the prior
+  // pause point. New items merge in until we pause again or finish.
+  const partialResults: Record<string, unknown> = { ...(ctx.priorResults ?? {}) };
+  const generationOrder = [...itemIds];
+
+  for (let i = 0; i < items.length; i++) {
+    const id = itemIds[i]!;
+    if (partialResults[id] !== undefined) continue;
+
+    opts.onFanoutItem?.(id, "started");
+    try {
+      const userMessage = substep.buildUserMessage(
+        ctx,
+        subResults,
+        items[i],
+        i
+      );
+      const { value } = await execute({
+        system: prompt.system,
+        messages: [
+          ...fewShot.flatMap((ex) => [
+            { role: "user" as const, content: ex.user },
+            { role: "assistant" as const, content: ex.assistant },
+          ]),
+          { role: "user" as const, content: userMessage },
+        ],
+        parser: substep.parser,
+        correctiveHint: prompt.correctiveHint,
+        signal: opts.signal,
+        role: opts.role,
+        maxAttempts: substep.maxAttempts ?? 2,
+      });
+      partialResults[id] = value;
+      opts.onFanoutItem?.(id, "completed");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      opts.onFanoutItem?.(id, "failed", msg);
+      throw err;
+    }
+
+    // Pause after each item.
+    return {
+      kind: "paused",
+      itemId: id,
+      itemIndex: i,
+      total: items.length,
+      partialResults,
+      generationOrder,
+    };
+  }
+
+  // All items in priorResults — reduce to the substep's value.
+  const ordered = itemIds.map((id) => partialResults[id]);
+  return { kind: "completed", value: substep.reduce(items, ordered) };
 }

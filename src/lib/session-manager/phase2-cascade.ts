@@ -219,14 +219,19 @@ async function runWireframeDataImpact(
     note: "Regenerating sample data — screen HTML will be preserved",
   });
 
-  const dataOut = await engine.runStep({
+  const dataResult = await engine.runStep({
     stepId: PRD_STEP_IDS.wireframeData,
     sessionId: session.id,
     inputs: session.slots,
     feedback: description,
     signal,
   });
-  const dataPayload = requireJson(dataOut, PRD_SLOT_IDS.wireframeData);
+  if (dataResult.kind !== "completed") {
+    throw new Error(
+      "wireframeData cascade returned unexpected paused — single runners can't pause"
+    );
+  }
+  const dataPayload = requireJson(dataResult.outputs, PRD_SLOT_IDS.wireframeData);
   const data = dataPayload.data as Record<string, unknown>;
 
   // Persist the new data slot.
@@ -361,7 +366,7 @@ async function runWireframeHtmlImpact(
     }
   }
 
-  const out = await engine.runStep({
+  const result = await engine.runStep({
     stepId: PRD_STEP_IDS.wireframeHtml,
     sessionId: session.id,
     inputs: session.slots,
@@ -371,7 +376,14 @@ async function runWireframeHtmlImpact(
     priorResults,
     signal,
   });
-
+  if (result.kind !== "completed") {
+    // onlyItemId is set, so the fanout takes the single-item regen path
+    // and never enters itemReview pause mode.
+    throw new Error(
+      "wireframeHtml single-item cascade returned unexpected paused"
+    );
+  }
+  const out = result.outputs;
   const filesPayload = requireFileset(out, PRD_SLOT_IDS.wireframeFiles);
   const beforeFiles = existingFiles;
   const updated = await storage.setSlot(

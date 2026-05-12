@@ -88,6 +88,10 @@ function stepChipState(
     }
   }
   if (state.kind === "review" && state.stepId === step.id) return "review";
+  // M14: per-item review state visually maps to the same step's review
+  // chip. The lifecycle description line below the strip shows the
+  // "item Y of N" detail.
+  if (state.kind === "review:item" && state.stepId === step.id) return "review";
   if (state.kind === "complete") return "complete";
 
   // No active state on this step. Check whether all the step's outputs are

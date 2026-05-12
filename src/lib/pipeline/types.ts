@@ -178,6 +178,18 @@ export interface FanoutRunner {
     ctx: StepContext
   ) => Record<string, SlotPayload>;
   maxAttempts?: number;
+  /** M14: when true, the runner pauses after each item completes,
+   *  surfaces the item via a `slot_item_ready` SSE event, and yields
+   *  control back to the engine (which transitions lifecycle to
+   *  `review:item`). The engine resumes the fanout when the user
+   *  approves the item. Defaults to false (existing all-or-nothing
+   *  semantics). */
+  itemReview?: boolean;
+  /** M14: when itemReview=true, how many items to draft in the
+   *  background while the user reviews the current one. Defaults to 0
+   *  (no lookahead — synchronous one-at-a-time). M14.5 wires this up;
+   *  M14.1 ignores it. */
+  lookahead?: number;
 }
 
 /** A ComposeRunner runs sequential substeps and reduces to slot payloads. */
@@ -229,6 +241,14 @@ export interface ComposeFanoutSubstep {
     results: readonly unknown[]
   ) => unknown;
   maxAttempts?: number;
+  /** M14: pause after each item (see FanoutRunner.itemReview). When
+   *  set on a compose substep, the compose runner halts after this
+   *  substep yields paused, the engine emits review:item, and on
+   *  resume the compose runner re-enters at the same substep. */
+  itemReview?: boolean;
+  /** M14: lookahead for background pre-generation. M14.5 wires; M14.1
+   *  ignores. */
+  lookahead?: number;
 }
 
 export type StepRunner = SingleRunner | FanoutRunner | ComposeRunner;
