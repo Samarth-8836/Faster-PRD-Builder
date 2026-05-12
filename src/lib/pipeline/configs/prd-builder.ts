@@ -415,6 +415,19 @@ ${trimContractForDetail(contract)}
     },
     // -------------------------------------------------------------------
     // Step: screen (compose: extract + validate + correct?)
+    //
+    // M14.9: gate flipped to "auto" so the user doesn't have to manually
+    // approve the screen inventory text before per-screen visuals
+    // appear. Flow becomes: Workflows approve → screen step auto-runs
+    // (text streams to top panel via M14.8 streamingSlotId) →
+    // wireframeData auto → wireframeHtml.screens fanout pauses
+    // per-screen for visual review under the same Screens top-tab.
+    // The screen inventory text is visible in the top 50% throughout
+    // the per-screen visual walk, so the user has both the rough plan
+    // (text) and the visual mockup for each screen at the same time.
+    //
+    // Iteration on the screen inventory is still supported via chat:
+    // the M12.1 cascade preview path handles it.
     // -------------------------------------------------------------------
     {
       id: STEP_SCREEN,
@@ -424,9 +437,9 @@ ${trimContractForDetail(contract)}
         "Decisions about which screens exist, what each screen shows, and how screens link to one another (e.g., add a screen, change a screen's purpose, fix a navigation gap).",
       dependsOn: [STEP_WORKFLOW],
       produces: [SLOT_SCREEN_INVENTORY],
-      gate: "review",
+      gate: "auto",
+      iterationGate: "review",
       reviewPlaceholder: "Ask about the screens or request a change...",
-      approveLabel: "Approve → Generate Wireframe",
       runner: {
         kind: "compose",
         substeps: [

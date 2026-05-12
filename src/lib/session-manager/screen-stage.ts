@@ -13,6 +13,7 @@ import { requireMarkdown } from "@/lib/pipeline/slots";
 import type { SessionLifecycle } from "@/lib/pipeline/state";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
+import { runWireframeStage } from "./wireframe-stage";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -172,6 +173,33 @@ export async function runScreenStage(
       status: "completed",
       note: "Screen Inventory generated",
     });
+
+    // M14.9: screen step's normal gate is now "auto" — instead of
+    // pausing at review:screen, chain straight into the wireframe
+    // stage so the per-screen visual fanout begins immediately. The
+    // user reviews screens individually (text in top panel from
+    // streamingSlotId; iframe in bottom panel from wireframeHtml.
+    // screens fanout). On iteration-after-complete, `iterationGate`
+    // is "review" — the cascade engine handles that path separately.
+    const screenStepConfig = PRD_PIPELINE.steps.find(
+      (s) => s.id === PRD_STEP_IDS.screen
+    );
+    const effectiveGate = screenStepConfig?.gate ?? "review";
+
+    if (effectiveGate === "auto") {
+      sse.send({
+        type: "progress",
+        op: "phase2.screen_stage",
+        status: "completed",
+        note: "Screens ready - generating per-screen visuals",
+      });
+      // Refresh and chain into the wireframe stage (data + html
+      // substeps). The wireframe stage's screens fanout pauses
+      // per-screen, surfacing each visual under the Screens top-tab.
+      const refreshed = (await storage.getSession(sessionId))!;
+      await runWireframeStage({ session: refreshed, sse, signal });
+      return;
+    }
 
     const reviewState: SessionLifecycle = {
       kind: "review",
