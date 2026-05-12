@@ -1,6 +1,8 @@
 # Chapter 03 — Storage and state
 
-Last touched: 2026-05-09 (M13).
+Last touched: 2026-05-12 (M14 — added optional
+`Session.itemReviewState` + `IStorage.setItemReviewState`; full detail
+in chapter 13).
 
 All paths under `src/lib/storage/`.
 
@@ -43,6 +45,7 @@ to the chapter that explains its lifecycle.
 | `regenContext` | Chapter 10 §10.2 |
 | `chat` / `chatSummary` | Chapter 10 §10.6 |
 | `changeLog` / `changeLogSummary` | Chapter 10 §10.5 |
+| `itemReviewState` | Chapter 13 §13.6 |
 | `suspended` | Chapter 06 §6.6 |
 
 ## §3.2 `SessionSummary`
@@ -102,6 +105,11 @@ The storage abstraction has 17 methods. They cluster by purpose:
 - `bumpPipelineVersion(id)` — `pipelineVersion = (pipelineVersion ?? 1) + 1`
 - `setPendingVersionBump(id, pending)`
 
+### Per-item review (M14)
+- `setItemReviewState(id, stepId, state | null)` — replace the
+  per-step item-review state. Null clears it (called at step finalize
+  and on rollback). See chapter 13 §13.6.
+
 ### Miscellaneous
 - `setTitle(id, title)`
 
@@ -153,6 +161,13 @@ which felt like the prior version was lost. The fix preserves the
 high-water mark.
 
 ## §3.6 `SuspendedSnapshot`
+
+Note: `itemReviewState` is NOT carried in the snapshot. Rolling back
+from `review:item` discards the partial fanout work; the user re-walks
+from `initialStep` on restore and regenerates per-item state on demand.
+See chapter 13 §13.6.
+
+
 
 ```ts
 interface SuspendedSnapshot {

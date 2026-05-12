@@ -1,6 +1,8 @@
 # Chapter 10 — Cross-cutting concerns
 
-Last touched: 2026-05-09 (M13).
+Last touched: 2026-05-12 (M14 — added §10.12-10.14: per-item review,
+lookahead store, impact analyzer, cross-step UI routing. Full
+treatment in chapter 13).
 
 These features don't belong to any one chapter — they thread through
 storage, operations, UI, and the cascade flow. Each is described once
@@ -292,7 +294,66 @@ M12.3 fix `e7a4dec`.
 - **Fire-and-forget LLM calls**: diff summaries (`fireDiffSummary`)
   use `setImmediate`; titled (`runTitle`) is awaited but in parallel
   with the foreground op via Promise.all.
+- **M14 lookahead**: in-memory `lookahead-store` runs background
+  pre-generation tasks per session. Kicked on pause, harvested at the
+  next approve, aborted on rollback / iteration. Independent of
+  per-step `concurrency`. See §10.13.
 
 There's no global concurrency limiter. Free-tier rate limits are
 enforced provider-side; if you hit them, the executor's retry kicks in
 once and then surfaces the error.
+
+## §10.12 Per-item review (M14)
+
+**Goal.** Per-item visualization + approval + iteration inside a
+fanout substep — give the user early visual feedback and surgical
+iteration instead of full-step regenerations.
+
+**Mechanism.** Opt-in flag (`itemReview: true`) on a fanout substep.
+The runner pauses after each item, the engine bubbles `RunStepResult
+{ kind: "paused" }` to the manager, the manager persists
+`Session.itemReviewState[stepId]` + emits `slot_item_ready` + sets
+lifecycle to `review:item`. On approve the runner resumes via threaded
+`priorResults` / `subResults`.
+
+Full chapter: 13. Two-tier approve (per-item gates inside an outer
+step-level `review:<stepId>` gate) preserves M12.1 cascade machinery
+unchanged at the step level.
+
+## §10.13 Lookahead store (M14.5)
+
+**Goal.** While the user reads item N, draft item N+1 in the
+background so approving N feels instant.
+
+**Mechanism.** `src/lib/session-manager/lookahead-store.ts` — an
+in-memory `Map<sessionId, Map<itemKey, PendingTask>>`. `kick()` starts
+a background task wrapped in an AbortController. `harvestAndEmitLookahead`
+drains completed results at the start of the next `/api/approve`.
+`abortAll(sessionId)` cancels in-flight tasks on rollback or
+iteration.
+
+Lookahead is **latency optimization, not correctness**. Lost results
+on server restart just mean the next approve regenerates the item.
+See chapter 13 §13.9 for the full lifecycle.
+
+## §10.14 Impact analyzer (M14.6)
+
+**Goal.** When the user iterates ("make screen 3 use a sidebar")
+during `review:item`, regenerate only the items the change actually
+affects — keep ✓ Reviewed on the rest.
+
+**Mechanism.** `op-2-11-item-impact` + `phase2.item_impact` prompt +
+`parseItemImpact` parser. Fast model role, structured output, parser
+enforces exhaustive coverage (every input itemId is classified
+AFFECTED or UNAFFECTED). The manager (`handlePhase2ReviewItemChat`)
+clears affected items from `partialResults`, flags them in
+`needsReReview`, emits `slot_item_marked(updated)` for each, and
+re-dispatches the stage — the fanout regenerates only the missing
+items.
+
+Conservative-by-default (false negatives preferred over false
+positives). Cross-step iteration falls back to the M12.1
+`previewCascade` path. Soft-fail: analyzer failure → progress(failed)
+note, no state changes.
+
+Full chapter: 13 §13.10.

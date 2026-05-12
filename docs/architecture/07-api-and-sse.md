@@ -1,6 +1,8 @@
 # Chapter 07 — API routes and SSE wire format
 
-Last touched: 2026-05-09 (M13).
+Last touched: 2026-05-12 (M14 — added 3 `slot_item_*` events;
+`/api/approve` accepts `itemId`; `/api/wireframe` serves per-screen
+partials. Depth in chapter 13).
 
 The server is a thin layer of Next.js App Router route handlers. Each
 handler validates input, calls a `SessionManager` method, and
@@ -36,9 +38,13 @@ Response: SSE stream — emits `validation_result`, then `state` if
 PASS, then either restores Phase 2 or runs the first stage.
 
 ### §7.1.3 `POST /api/approve` — advance from review
-Body: `{ sessionId: string }`.
+Body: `{ sessionId: string, itemId?: string }`.
 
 Calls `manager.approve(...)`. SSE stream.
+
+M14: when the session is in `review:item`, the manager uses
+`state.itemId` from the lifecycle; `itemId` in the body is
+informational. When in `review`, it's ignored. See chapter 13 §13.8.
 
 ### §7.1.4 `POST /api/rollback` — back to Phase 1
 Body: `{ sessionId: string }`.
@@ -88,6 +94,21 @@ Path traversal defense: rejects paths containing `..` or starting
 with `/`. The iframe runs `sandbox="allow-scripts"` (no
 `allow-same-origin`) so cross-origin restrictions are inherent.
 
+**M14.4 — partial serving during the per-screen walk.** Three-level
+resolution (see chapter 13 §13.13):
+
+1. `session.slots[wireframeFiles].files[path]` — final fileset.
+2. For `<screen-id>.html` requests during the walk, falls through to
+   `session.itemReviewState[<sourceStepId>].partialResults[screenId]`
+   (looked up via `pipeline.ui.perItemSlots` entries with
+   `renderer: "iframe"`).
+3. For `data.js` during the walk, formats on the fly from the first
+   `json`-kind slot's data via `formatDataJs`.
+
+Cache headers are `no-store` because content version-bumps don't
+update the path; the iframe key in `PerItemTabPanel` (`itemId:
+itemVersion`) forces a remount/refetch on regeneration.
+
 ### §7.1.10 `POST /api/test-llm` — health check
 Manual sanity endpoint that fires one LLM call. Used during
 deployment to verify env var setup.
@@ -110,6 +131,13 @@ type StreamEvent =
   | { type: "slot_delta"; slotId; text }
   | { type: "slot"; slotId; payload }
   | { type: "slot_cleared"; slotId }
+  // M14 per-item events:
+  | { type: "slot_item_ready"; slotId; stepId; subStepId?; itemId;
+      itemIndex; total; payload }
+  | { type: "slot_item_progress"; slotId; stepId; subStepId?; itemId;
+      status: "queued" | "started" | "completed" | "failed"; note? }
+  | { type: "slot_item_marked"; slotId; stepId; itemId;
+      status: "reviewed" | "needs_re_review" | "updated" }
   | { type: "state"; state }
   | { type: "progress"; op; status: "started" | "completed" | "failed"; note? }
   | { type: "validation_result"; status: "PASS" | "FAIL"; issues; suggestions }
@@ -129,6 +157,9 @@ type StreamEvent =
 | `slot_delta` | Streaming token of a markdown slot (op-1-0, op-1-1) | Append to slot's payload.content via document store |
 | `slot` | Canonical slot payload after persistence | Set the slot in document store; mark finalized |
 | `slot_cleared` | Slot is being rewound (cascade dispatcher) | Drop the slot in document store |
+| `slot_item_ready` | M14: a fanout item paused with a partial result; or lookahead harvest surfaced a precomputed item | Append item to `itemReviewState[stepId]`, render it in the bottom-50% panel, switch active top-tab via cross-step UI routing |
+| `slot_item_progress` | M14: ephemeral per-item LLM-call status | Update transient `itemStatus[itemId]` for the ⏳ badge |
+| `slot_item_marked` | M14: per-item review flag changed (approved or impact-analyzer-affected) | Flip the tab badge (✓ reviewed / ⚠ updated) |
 | `state` | Lifecycle transition | Update `current.state`; sync active tab |
 | `progress` | Operation lifecycle markers — `op` is a stable string, `status` indicates phase, `note` is optional human text | Append to system messages if status is completed/failed AND note is set |
 | `validation_result` | After Phase 1 validate (PASS or FAIL) | Append a system message with formatted issues / "Phase 1 validated" |

@@ -1,6 +1,8 @@
 # Chapter 02 — The pipeline framework
 
-Last touched: 2026-05-09 (M13).
+Last touched: 2026-05-12 (M14 — added review:item lifecycle,
+`RunStepResult` discriminated union, fanout `itemReview`/`lookahead`
+flags, `PipelineUiConfig.perItemSlots`. Depth in chapter 13).
 
 The pipeline framework is the heart of the application. It's a
 declarative description of how a multi-step LLM artifact flow runs,
@@ -164,6 +166,18 @@ interface FanoutRunner {
 When the engine is invoked with `onlyItemId` set, the fanout regenerates
 only that item; the rest reuse `priorResults`.
 
+**M14 additions** (full detail in chapter 13):
+
+- `itemReview?: boolean` — when true, the runner pauses after each
+  item, surfaces it via `slot_item_ready` SSE, and returns a
+  `RunStepResult { kind: "paused" }` (see §2.6 below). On resume,
+  the runner skips items already in `ctx.priorResults` and continues
+  at the next missing item.
+- `lookahead?: number` — number of items to draft in the background
+  while paused on the current one. Default 0 (synchronous).
+- These flags are also available on `ComposeFanoutSubstep`. The PRD
+  config sets both on `workflow.detail` and `wireframeHtml.screens`.
+
 #### `ComposeRunner` (`runner.kind === "compose"`)
 Sequential substeps. Each substep is either a single or a fanout. The
 final `reduce` builds the slot payloads from the accumulated substep
@@ -210,12 +224,27 @@ type SessionLifecycle =
   | { kind: "phase1_complete" }
   | { kind: "running"; stepId: StepId }
   | { kind: "review";  stepId: StepId }
+  | {                                  // M14
+      kind: "review:item";
+      stepId: StepId;
+      subStepId?: string;
+      itemId: string;
+      itemIndex: number;
+      total: number;
+    }
   | { kind: "complete" };
 ```
 
 Pre-M11 the codebase had a 9-member `Phase` string union with a
 hand-rolled `TRANSITIONS` map. That's gone. Valid transitions are
 derived from the config (gate, dependsOn).
+
+`review:item` (M14) is the per-item micro-gate variant — fires when
+a fanout substep with `itemReview: true` paused after producing an
+item. The user reviews / approves / iterates per item; the outer
+step's `review:<stepId>` gate still fires once after the fanout
+fully reduces. Full lifecycle table (allowed transitions in / out of
+`review:item`) is in chapter 13 §13.3.
 
 Helpers:
 - `describeLifecycle(state)` → human label for the chip strip footer
@@ -242,14 +271,39 @@ The engine owns:
 ### `runStep` flow
 
 1. Resolve the step config from `args.stepId`.
-2. Build `StepContext` from `inputs`/`feedback`/`target`/etc.
+2. Build `StepContext` from `inputs`/`feedback`/`target`/`subResults`/etc.
 3. Dynamic import of `./runners/index.ts` (lazy so the read-only
    methods don't pull `prompts/operations` into Node test loaders).
 4. Dispatch on `runner.kind` to `runSingle` / `runFanout` / `runCompose`.
 5. Forward `step.modelRole` to the runner.
-6. Return `remapToProducedSlots(step, raw)`. This expands `__default__`
+6. **If the runner returns `paused`** (M14, fanout/compose only),
+   bubble it up as `RunStepResult { kind: "paused", ... }`. The
+   caller (manager / stage runner) persists `itemReviewState`,
+   emits `slot_item_ready` + `state`, and lifecycle transitions to
+   `review:item`. See chapter 13 §13.5 for the discriminated union.
+7. Otherwise, return `{ kind: "completed", outputs:
+   remapToProducedSlots(step, raw) }`. This expands `__default__`
    to the first produces slot id and validates every produces slot is
    set.
+
+### `RunStepResult` discriminated union (M14)
+
+```ts
+type RunStepResult =
+  | { kind: "completed"; outputs: Record<DocSlotId, SlotPayload> }
+  | {
+      kind: "paused";
+      stepId; subStepId?;
+      itemId; itemIndex; total;
+      partialResults; generationOrder;
+      priorSubResults?;
+    };
+```
+
+Pre-M14 `runStep` returned the outputs map directly. The wrapper
+preserves backwards-compatible "completed" behavior; only fanout
+substeps with `itemReview: true` produce the "paused" variant.
+Chapter 13 §13.5 has the full bridge.
 
 ### `previewCascade` flow
 
@@ -324,6 +378,8 @@ Inside `src/lib/pipeline/`:
 - `runners/{single,fanout,compose}.ts` + `index.ts`
 - `configs/{index,prd-builder,research-report}.ts`
 - `__tests__/{topo,state,preview,fixture}.test.ts`
+- `__tests__/itemreview-lifecycle.test.ts` — M14.1 transitions test
+  (10 cases covering review:item entry/exit + invalid transitions).
 
 NOT inside (lives elsewhere):
 - The orchestration that calls `engine.runStep` — that's

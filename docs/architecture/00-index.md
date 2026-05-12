@@ -44,6 +44,7 @@ know it might have drifted from the code.
 | [10](10-cross-cutting-concerns.md) | Cross-cutting concerns | Drift, change log, diff summaries, regen context, version bumping, summarization |
 | [11](11-adding-a-new-pipeline.md) | Adding a new pipeline | Step-by-step playbook, genericity guard rail, common pitfalls |
 | [12](12-configuration-and-testing.md) | Configuration & testing | Env vars, LLM setup, dev workflow, unit tests, manual tests |
+| [13](13-per-item-review.md) | Per-item review (M14) | `review:item` lifecycle, `RunStepResult`, lookahead store, impact analyzer, `perItemSlots`, two-tier approve, mermaid + iframe renderers |
 
 ---
 
@@ -55,7 +56,11 @@ A new domain artifact (slot) | 02 §2.3, 09 §9.1.2 (PRD slot example)
 A new pipeline step | 02 §2.4, 11 §11.2
 A new prompt | 05 §5.1, 05 §5.2
 A new pipeline (whole new domain) | 11 (full chapter)
+Adding per-item review to a step | 13 §13.15
 The cascade behavior | 02 §2.6, 06 §6.5, 10 §10.4
+The per-item review flow (M14) | 13 (full chapter)
+The lookahead store / background pre-generation | 13 §13.9
+The impact analyzer (M14.6) | 13 §13.10
 Drift checking | 04 §4.5, 06 §6.4, 10 §10.3
 The chat / review classifier | 04 §4.4, 06 §6.4, 10 §10.6
 The pipeline picker UI | 08 §8.4, 11 §11.5
@@ -84,7 +89,9 @@ Adding a new state to the lifecycle | 02 §2.5, 06 §6.2
   research-report ("Brief", "Draft", "Finalize").
 - **Lifecycle state** — Tagged union covering the session's current
   position: `phase1` / `phase1_complete` / `running:<stepId>` /
-  `review:<stepId>` / `complete`.
+  `review:<stepId>` / `review:item{stepId, itemId, ...}` / `complete`.
+  The `review:item` variant (M14) fires when a fanout substep with
+  `itemReview: true` paused after producing an item.
 - **First-impact step** — The earliest step in topological order whose
   output is affected by a user-described change. Drives cascade scope.
 - **Cascade** — Re-running a step plus its transitive dependents to
@@ -103,3 +110,24 @@ Adding a new state to the lifecycle | 02 §2.5, 06 §6.2
   re-locks via iteration-on-complete (M12.2).
 - **Branded id** — Compile-time-only nominal type around `string`
   (`StepId`, `PhaseId`, `DocSlotId`) that prevents mixing up id kinds.
+- **Per-item review (M14)** — Opt-in fanout-substep mode where the
+  runner pauses between items, the user reviews each via a
+  bottom-50% tab panel, the system pre-generates ahead via the
+  lookahead store, and iteration during the pause triggers the
+  impact analyzer to surgically regenerate only affected items.
+  Full details in chapter 13.
+- **Lookahead store (M14.5)** — In-memory, per-session map of
+  pre-computed fanout items. Tasks kicked on pause, harvested on
+  the next approve, aborted on rollback/iteration. Latency
+  optimization only; never load-bearing for correctness.
+- **Impact analyzer (M14.6)** — LLM op that classifies the items in
+  a paused fanout as AFFECTED / UNAFFECTED given an iteration
+  request. Affected items regenerate, unaffected items keep their
+  reviewed status.
+- **`perItemSlots`** — Pipeline UI config mapping a top-tab slot id
+  to the source step + renderer for its bottom-50% per-item panel.
+  Drives cross-step UI routing (e.g. wireframeHtml.screens items
+  surface under the Screens top-tab).
+- **Two-tier approve** — Step-level review gate (M12.1) plus
+  optional per-item micro-gates (M14). Per-item gates fire inside
+  the fanout; the outer step gate still fires once after reduce.

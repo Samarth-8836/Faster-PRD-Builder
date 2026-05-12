@@ -1,6 +1,8 @@
 # Chapter 06 — Session manager
 
-Last touched: 2026-05-09 (M13).
+Last touched: 2026-05-12 (M14 — added `handleItemApprove` +
+`handlePhase2ReviewItemChat`; per-item review dispatch in
+`handleMessage` / `approve`. Depth in chapter 13).
 
 The session manager is the top-level coordinator. It routes by
 lifecycle state, dispatches by `pipelineId`, owns the per-session
@@ -34,7 +36,13 @@ current state:
 |---|---|
 | `phase1` / `phase1_complete` | `handlePhase1Chat` |
 | `review:<stepId>` / `complete` | `handlePhase2ReviewChat` |
+| `review:item` (M14) | `handlePhase2ReviewItemChat` |
 | `running:<stepId>` | throws `SessionBusyError` |
+
+`handlePhase2ReviewItemChat` is the M14.6 entry: classify
+question/change, drift-check, then either fall back to the existing
+M12.1 cascade preview (cross-step iteration) or invoke the impact
+analyzer for same-step surgical regen. Full flow in chapter 13 §13.8.
 
 State transitions are owned by the operations themselves (validate,
 approve, cascade). The manager doesn't compute next-state from a
@@ -117,9 +125,14 @@ The pending preview is held in-memory in `preview-store.ts`:
 `cancelCascade(sessionId)`: just `clearPendingPreview(sessionId)`.
 Server is fire-and-forget (204).
 
-## §6.6 Approve — `approve(sessionId, sse, signal)`
+## §6.6 Approve — `approve(sessionId, sse, signal, itemId?)`
 
-State must be `review`. Generic walk:
+State must be `review` or `review:item`. If `review:item`, dispatches
+to `handleItemApprove` (M14 — see chapter 13 §13.8): marks the paused
+item reviewed, harvests lookahead, re-dispatches the stage so the
+fanout picks up at the next item or finalizes.
+
+Otherwise (`review`), generic walk:
 1. Look up `currentStep` from `state.stepId`.
 2. Find `nextStepId = engine.nextRunnableStep(session.slots)`.
 3. If `null`: pipeline complete. Set state to `complete`, handle
@@ -140,7 +153,9 @@ they're consecutive auto/review pair.
 
 ## §6.7 Rollback — `rollbackToPhase1`
 
-Allowed from `review:*` or `complete`. Steps:
+Allowed from `review`, `review:item`, or `complete`. M14 added the
+`review:item` branch — rollback also calls `abortLookaheads(sessionId)`
+to cancel any background pre-generation in flight. Steps:
 1. `clearPendingPreview` — pending plan no longer valid.
 2. `clearRegenContext` — cached priors are not part of the rolled-
    back snapshot.
@@ -221,6 +236,9 @@ These are thin wrappers around `engine.runStep`. They:
 - Maintain ticker counters for fanout substeps ("3/8 workflows
   detailed").
 - Persist produced slots, fire diff summaries.
+- M14: if `engine.runStep` returns `RunStepResult { kind: "paused" }`,
+  call `persistAndEmitPause` + `kickLookaheadAfterPause` (chapter 13
+  §13.8) and return early — the next user approve will resume.
 - Set state to `review:<stepId>` (or auto-advance if the next step is
   `auto`).
 - On error: rollback to `errorRollbackState` (default
