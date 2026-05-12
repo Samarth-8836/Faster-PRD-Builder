@@ -46,6 +46,7 @@ know it might have drifted from the code.
 | [12](12-configuration-and-testing.md) | Configuration & testing | Env vars, LLM setup, dev workflow, unit tests, manual tests |
 | [13](13-per-item-review.md) | Per-item review (M14) | `review:item` lifecycle, `RunStepResult`, lookahead store, impact analyzer, `perItemSlots`, two-tier approve, mermaid + iframe renderers |
 | [14](14-app-workflow-visualization.md) | App workflow visualization | Mermaid diagrams: lifecycle states, end-to-end sequence, per-item walk, wireframe stage internals, log-reading guide |
+| [15](15-app-workflow-plain-language.md) | App workflow — plain-language guide | Companion to chapter 14, written in product/UX language. What you see, what you click, what gets redone when. Technical asides point back to chapter 14 |
 
 ---
 

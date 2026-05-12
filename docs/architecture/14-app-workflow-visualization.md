@@ -5,6 +5,12 @@
 > and 13 (per-item review). Read those for the underlying mechanics —
 > this chapter just diagrams the flows so you can trace what happens
 > when the user clicks a button.
+>
+> **Looking for a non-technical version?** [Chapter 15](15-app-workflow-plain-language.md)
+> tells the same story in product/UX language ("the app", "the AI",
+> "what you see when you click X") with technical asides pointing back
+> here. Hand it to a new product person or use it when explaining the
+> system to someone outside the team.
 
 ---
 
