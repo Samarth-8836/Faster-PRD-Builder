@@ -36,4 +36,9 @@ export {
   SlotMissingError,
   SlotKindMismatchError,
 } from "./slots";
-export { runSingle, runFanout, runCompose } from "./runners";
+export {
+  runSingle,
+  runFanout,
+  runCompose,
+  runOneComposeFanoutItem,
+} from "./runners";

@@ -14,7 +14,10 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import type { SlotPayload } from "@/lib/pipeline/types";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
-import { persistAndEmitPause } from "./item-review";
+import {
+  kickLookaheadAfterPause,
+  persistAndEmitPause,
+} from "./item-review";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -205,6 +208,18 @@ export async function runWireframeStage(
         sse,
         existingReviewed: htmlItemReview?.reviewed,
         existingNeedsReReview: htmlItemReview?.needsReReview,
+      });
+      // M14.5: kick lookahead for the next screen(s). The inputs map
+      // here includes the freshly-generated wireframeData from the
+      // earlier dataResult — the lookahead's buildUserMessage will
+      // read the data shape from there.
+      kickLookaheadAfterPause({
+        sessionId,
+        pipelineId: PRD_PIPELINE.id,
+        paused: htmlResult,
+        inputs: { ...compressedSession.slots, ...dataOut },
+        priorOutputs: compressedSession.regenContext,
+        changeHistory,
       });
       return;
     }

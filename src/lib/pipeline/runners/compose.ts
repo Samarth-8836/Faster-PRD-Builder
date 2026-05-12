@@ -247,6 +247,45 @@ type ItemReviewSubstepResult =
       generationOrder: string[];
     };
 
+/** M14.5: run a single item of a compose-fanout substep, return the
+ *  parsed value. Used by the lookahead-store background task — given
+ *  a paused fanout, the manager kicks off these for the next item(s)
+ *  so they're ready when the user clicks Mark reviewed → next.
+ *
+ *  Behaviorally identical to one iteration of the runItemReviewSubstep
+ *  loop, but exposed standalone so the lookahead path doesn't need to
+ *  invoke the whole fanout machinery just to compute one item. */
+export async function runOneComposeFanoutItem(args: {
+  substep: ComposeFanoutSubstep;
+  ctx: StepContext;
+  subResults: Record<string, unknown>;
+  item: unknown;
+  index: number;
+  signal?: AbortSignal;
+  role?: ModelRole;
+}): Promise<unknown> {
+  const { substep, ctx, subResults, item, index, signal, role } = args;
+  const prompt = getPrompt(substep.prompt);
+  const fewShot = prompt.fewShot ?? [];
+  const userMessage = substep.buildUserMessage(ctx, subResults, item, index);
+  const { value } = await execute({
+    system: prompt.system,
+    messages: [
+      ...fewShot.flatMap((ex) => [
+        { role: "user" as const, content: ex.user },
+        { role: "assistant" as const, content: ex.assistant },
+      ]),
+      { role: "user" as const, content: userMessage },
+    ],
+    parser: substep.parser,
+    correctiveHint: prompt.correctiveHint,
+    signal,
+    role,
+    maxAttempts: substep.maxAttempts ?? 2,
+  });
+  return value;
+}
+
 async function runItemReviewSubstep(
   substep: ComposeFanoutSubstep,
   ctx: StepContext,

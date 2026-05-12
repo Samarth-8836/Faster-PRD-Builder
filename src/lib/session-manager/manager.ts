@@ -23,6 +23,7 @@ import {
 } from "@/lib/storage";
 import { runStepStage } from "./generic-stage";
 import { runGenericCascade } from "./generic-cascade";
+import { abortLookaheads, harvestAndEmitLookahead } from "./item-review";
 import { runPhase2Cascade } from "./phase2-cascade";
 import { runScreenStage } from "./screen-stage";
 import { runWireframeStage } from "./wireframe-stage";
@@ -397,6 +398,11 @@ export class SessionManager {
     // server-side so a refresh-then-Confirm with a stale plan doesn't
     // reapply the OLD change.
     clearPendingPreview(session.id);
+    // M14.5: a new change request invalidates any in-flight
+    // lookahead too — the next items may now need to be regenerated
+    // with the iteration context baked in (M14.6's impact analyzer
+    // handles that surgically; for M14.5 we just abort).
+    abortLookaheads(session.id);
 
     if (conv.mode === "question") {
       sse.send({ type: "assistant_message", content: conv.answer });
@@ -883,13 +889,28 @@ export class SessionManager {
       stepIdStr,
       updatedReview
     );
+    const reviewStepProduces = pipelineFor(session).steps.find(
+      (s) => s.id === state.stepId
+    )?.produces[0] as string;
     sse.send({
       type: "slot_item_marked",
-      slotId: pipelineFor(session).steps.find((s) => s.id === state.stepId)
-        ?.produces[0] as string,
+      slotId: reviewStepProduces,
       stepId: stepIdStr,
       itemId: state.itemId,
       status: "reviewed",
+    });
+
+    // M14.5: harvest any lookahead results computed in the background
+    // while the user was reviewing. Items merged into partialResults
+    // and surfaced via slot_item_ready — the fanout below will then
+    // see them in priorResults and skip past them, pausing on
+    // whichever next item isn't yet pre-computed.
+    await harvestAndEmitLookahead({
+      sessionId: session.id,
+      stepId: stepIdStr,
+      slotId: reviewStepProduces,
+      sse,
+      storage: this.storage,
     });
 
     // Re-dispatch the stage. The stage reads itemReviewState and
@@ -934,6 +955,10 @@ export class SessionManager {
       // Drop any stale pending cascade preview — the user is taking a
       // different path now, the in-memory plan is no longer valid.
       clearPendingPreview(sessionId);
+      // M14.5: abort any in-flight lookahead LLM calls — the user is
+      // leaving the pause state, those background results would be
+      // discarded anyway.
+      abortLookaheads(sessionId);
       // Drop any cascade regen context — those cached prior versions
       // are not part of the rolled-back snapshot.
       await this.storage.clearRegenContext(sessionId);

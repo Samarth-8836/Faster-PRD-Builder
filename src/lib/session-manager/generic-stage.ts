@@ -31,7 +31,10 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import type { SlotPayload, StepConfig, StepId } from "@/lib/pipeline/types";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
-import { persistAndEmitPause } from "./item-review";
+import {
+  kickLookaheadAfterPause,
+  persistAndEmitPause,
+} from "./item-review";
 
 export interface StageRunInput {
   session: Session;
@@ -163,6 +166,18 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
           sse,
           existingReviewed: itemReview?.reviewed,
           existingNeedsReReview: itemReview?.needsReReview,
+        });
+        // M14.5: kick background lookahead for the next item(s). The
+        // tasks run after this function returns; the next /api/approve
+        // harvests their results.
+        kickLookaheadAfterPause({
+          sessionId,
+          pipelineId: pipeline.id,
+          paused: result,
+          inputs: compressedSession.slots,
+          priorOutputs: compressedSession.regenContext,
+          changeHistory,
+          role: step.modelRole,
         });
         return;
       }

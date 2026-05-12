@@ -13,7 +13,10 @@ import { requireMarkdown } from "@/lib/pipeline/slots";
 import type { SessionLifecycle } from "@/lib/pipeline/state";
 import { type SSEWriter } from "@/lib/streaming";
 import { getStorage, type Session } from "@/lib/storage";
-import { persistAndEmitPause } from "./item-review";
+import {
+  kickLookaheadAfterPause,
+  persistAndEmitPause,
+} from "./item-review";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -163,6 +166,15 @@ export async function runWorkflowStage(
         sse,
         existingReviewed: itemReview?.reviewed,
         existingNeedsReReview: itemReview?.needsReReview,
+      });
+      // M14.5: kick lookahead for the next workflow detail(s).
+      kickLookaheadAfterPause({
+        sessionId,
+        pipelineId: PRD_PIPELINE.id,
+        paused: result,
+        inputs: compressedSession.slots,
+        priorOutputs: compressedSession.regenContext,
+        changeHistory,
       });
       return;
     }
