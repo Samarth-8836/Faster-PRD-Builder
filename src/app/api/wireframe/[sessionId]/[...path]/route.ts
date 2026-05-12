@@ -69,6 +69,9 @@ export async function GET(_req: NextRequest, ctx: RouteParams) {
   //    itemReviewState.partialResults; the iframe in the bottom panel
   //    requests them via this route before the wireframeFiles slot
   //    reduces.
+  //
+  //    M14.9: partial payload may also be a `{ spec, html }` object
+  //    (new screen-detail fanout shape). Extract `.html` in that case.
   const htmlMatch = filename.match(/^([a-z][a-z0-9-]*)\.html$/i);
   if (htmlMatch) {
     const screenId = htmlMatch[1]!.toLowerCase();
@@ -86,8 +89,24 @@ export async function GET(_req: NextRequest, ctx: RouteParams) {
         if (typeof partial === "string" && partial.length > 0) {
           return serve(partial, filename);
         }
+        // M14.9: new screen-detail shape — { spec, html }.
+        if (
+          typeof partial === "object" &&
+          partial !== null &&
+          "html" in partial &&
+          typeof (partial as { html?: unknown }).html === "string" &&
+          (partial as { html: string }).html.length > 0
+        ) {
+          return serve((partial as { html: string }).html, filename);
+        }
       }
     }
+    // M14.9: serve a friendly placeholder when the screen hasn't been
+    // generated yet (instead of a 404 that leaves the user with no
+    // way to navigate — the iframe sandbox has no parent reference).
+    // The placeholder is self-contained and tells the user to use
+    // the tabs above to pick another screen.
+    return serve(notReadyPlaceholder(screenId), filename);
   }
 
   // 3. M14.4: data.js during the walk. The wireframeData step ran
@@ -113,6 +132,65 @@ export async function GET(_req: NextRequest, ctx: RouteParams) {
   }
 
   return new Response(`File not found: ${filename}`, { status: 404 });
+}
+
+/** M14.9: a self-contained HTML page served when a screen iframe
+ *  requests a screen that isn't in itemReviewState yet (e.g., the
+ *  user clicked an internal nav link to a screen that hasn't been
+ *  generated). The iframe sandbox has no parent reference, so any
+ *  client-side recovery has to live in the served HTML itself —
+ *  `history.back()` works within the iframe's own history stack. */
+function notReadyPlaceholder(screenId: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Screen "${escapeHtml(screenId)}" not yet ready</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family:
+    system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: #0a0a0a; color: #d4d4d4; }
+  .wrap { display: flex; align-items: center; justify-content: center;
+    height: 100%; padding: 24px; box-sizing: border-box; }
+  .card { max-width: 480px; padding: 24px 28px; border: 1px solid
+    #2a2a2a; border-radius: 12px; background: #141414; }
+  h1 { margin: 0 0 12px; font-size: 18px; font-weight: 600;
+    color: #f5f5f5; }
+  p { margin: 0 0 10px; font-size: 14px; line-height: 1.55;
+    color: #a3a3a3; }
+  code { background: #1f1f1f; padding: 2px 6px; border-radius: 4px;
+    font-size: 13px; color: #fbbf24; }
+  .actions { margin-top: 16px; display: flex; gap: 8px; }
+  button { font-family: inherit; font-size: 13px; padding: 6px 12px;
+    border-radius: 6px; border: 1px solid #2a2a2a; background: #1f1f1f;
+    color: #d4d4d4; cursor: pointer; }
+  button:hover { background: #2a2a2a; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Screen not yet ready</h1>
+      <p>The screen <code>${escapeHtml(screenId)}</code> hasn't been
+        generated yet. Use the bottom-tab strip above to pick a
+        screen that's already produced, or wait for this one to
+        finish during the walk.</p>
+      <div class="actions">
+        <button onclick="history.back()">← Back</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function serve(content: string, filename: string): Response {

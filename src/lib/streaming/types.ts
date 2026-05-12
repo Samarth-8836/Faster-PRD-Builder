@@ -26,8 +26,14 @@ export type StreamEvent =
   /** Incremental token of a streaming markdown slot (e.g. the contract).
    *  Only emitted for slots whose runner sets `stream: true`. */
   | { type: "slot_delta"; slotId: string; text: string }
-  /** Canonical slot payload — overwrites any partial deltas streamed. */
-  | { type: "slot"; slotId: string; payload: SlotPayload }
+  /** Canonical slot payload — overwrites any partial deltas streamed.
+   *  M14.9: `partial: true` marks a progressive emission from
+   *  `emitPartialSlotForStep` (the per-item review partial reduce).
+   *  Clients use this to distinguish "the fanout is still walking"
+   *  from "the step finalized" — the latter clears the per-item
+   *  bottom-panel mirror; the former does not. Absent / false on
+   *  canonical reductions. */
+  | { type: "slot"; slotId: string; payload: SlotPayload; partial?: boolean }
   /** Slot was discarded (e.g. cascade rewound past it). */
   | { type: "slot_cleared"; slotId: string }
   /** A fanout substep with itemReview=true just produced item N of M.

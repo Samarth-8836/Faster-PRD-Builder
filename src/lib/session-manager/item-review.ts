@@ -174,7 +174,11 @@ export async function emitPartialSlotForStep(args: {
 
   for (const [slotId, payload] of Object.entries(slots)) {
     await storage.setSlot(args.sessionId, slotId, payload);
-    args.sse.send({ type: "slot", slotId, payload });
+    // M14.9: mark the slot event partial so the client doesn't clear
+    // its per-item bottom-panel mirror. The canonical step-finalize
+    // slot emission (from the stage runner's setSlot+sse.send loop)
+    // omits the flag and signals the client to clean up.
+    args.sse.send({ type: "slot", slotId, payload, partial: true });
   }
 }
 

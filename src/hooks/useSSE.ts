@@ -323,12 +323,25 @@ function dispatch(event: StreamEvent): void {
       return;
     case "slot":
       doc.setSlot(event.slotId, event.payload);
-      // M14.7: do NOT clear itemReviewState on the slot event anymore —
-      // progressive partial-reduce emissions (M14.7 Bug 1 fix) also
-      // arrive as slot events during the per-item walk and we want
-      // the bottom panel to persist through them. The cleanup is now
-      // driven by the `state` event below, which fires the definitive
-      // "we're done with review:item" transition.
+      // M14.9: clear the step's per-item bottom-panel mirror on the
+      // CANONICAL slot emission — `event.partial` is set only by
+      // progressive emissions (emitPartialSlotForStep during the walk)
+      // which must NOT tear down the panel. The stage runner's
+      // post-reduce setSlot emits with `partial: undefined`, signaling
+      // the fanout finished and the panel can go away. Previously this
+      // was inferred from a state-transition heuristic which broke
+      // because every approve re-dispatches through running:<step>
+      // before the next review:item pause.
+      if (!event.partial) {
+        const pipeline = tryGetPipeline(session.current?.pipelineId);
+        if (pipeline) {
+          for (const step of pipeline.steps) {
+            if (String(step.produces[0]) === event.slotId) {
+              doc.setItemReviewForStep(String(step.id), null);
+            }
+          }
+        }
+      }
       return;
     case "slot_cleared":
       doc.clearSlot(event.slotId);
@@ -365,7 +378,6 @@ function dispatch(event: StreamEvent): void {
     case "state":
       if (session.current) {
         const currentPipelineId = session.current.pipelineId;
-        const prevState = session.current.state;
         session.setCurrent({
           ...session.current,
           state: event.state,
@@ -396,22 +408,11 @@ function dispatch(event: StreamEvent): void {
             event.state.itemId
           );
         }
-        // M14.7: when transitioning AWAY from review:item to anything
-        // other than another review:item on the same step (e.g., the
-        // step's outer review gate fires, or auto-advance to the next
-        // step), clear the previous step's itemReviewState mirror so
-        // the bottom panel goes away. This replaces the M14 "clear on
-        // slot event" logic which would tear down the panel during
-        // progressive partial-reduce emissions.
-        if (
-          prevState?.kind === "review:item" &&
-          !(
-            event.state.kind === "review:item" &&
-            String(event.state.stepId) === String(prevState.stepId)
-          )
-        ) {
-          doc.setItemReviewForStep(String(prevState.stepId), null);
-        }
+        // M14.9: per-item state cleanup is driven by the canonical
+        // slot event (see the `slot` case above) — the state-event
+        // heuristic in M14.7 over-cleared on the intermediate
+        // running:<sameStep> transition that every re-dispatch
+        // emits, wiping the tab strip down to the most recent item.
       }
       return;
     case "validation_result": {
