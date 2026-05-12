@@ -46,6 +46,10 @@ export interface WorkflowDetail {
   steps: string;
   exitCriteria: string;
   edgeCases: string;
+  /** M14.3: extracted from a ```mermaid ... ``` block in the response.
+   *  Undefined when the model omitted the Flow section (soft-fail).
+   *  The PerItemTabPanel's mermaid renderer reads this. */
+  mermaid?: string;
   raw: string;
 }
 
@@ -56,14 +60,30 @@ const DETAIL_SECTIONS = [
   "Edge cases",
 ] as const;
 
+const MERMAID_BLOCK_RE = /```mermaid\s*\r?\n([\s\S]*?)```/m;
+
 export function parseWorkflowDetail(input: string): ParseResult<WorkflowDetail> {
-  const text = stripCodeFences(input).trim();
+  // Don't strip outer fences — the response intentionally contains a
+  // fenced mermaid block now. Only strip a single full-document
+  // ```/``` wrap (rare and clearly wrong).
+  const text = unwrapDocumentFence(input).trim();
   if (!text) return fail("Workflow detail response was empty");
+
+  // The Flow section comes AFTER the 4 mandatory sections; finding the
+  // mermaid block first lets us compute an upper bound for the
+  // section-body search so the Edge cases body doesn't bleed into the
+  // mermaid fence.
+  const mermaidMatch = text.match(MERMAID_BLOCK_RE);
+  const flowStart = mermaidMatch
+    ? // back up past the **Flow** heading if present
+      Math.max(0, text.lastIndexOf("**Flow**", mermaidMatch.index ?? text.length))
+    : text.length;
+  const sectionScope = flowStart > 0 && flowStart < text.length ? text.slice(0, flowStart) : text;
 
   const positions: number[] = [];
   for (const heading of DETAIL_SECTIONS) {
     const start = positions.length === 0 ? 0 : positions[positions.length - 1]!;
-    const idx = indexOfBoldHeading(text, heading, start);
+    const idx = indexOfBoldHeading(sectionScope, heading, start);
     if (idx === -1) return fail(`Missing section: "**${heading}**"`);
     if (positions.length > 0 && idx <= positions[positions.length - 1]!) {
       return fail(`Section "${heading}" appeared out of order`);
@@ -74,21 +94,25 @@ export function parseWorkflowDetail(input: string): ParseResult<WorkflowDetail> 
   const bodies: string[] = [];
   for (let i = 0; i < DETAIL_SECTIONS.length; i++) {
     const start = positions[i]!;
-    const end = i + 1 < DETAIL_SECTIONS.length ? positions[i + 1]! : text.length;
+    const end =
+      i + 1 < DETAIL_SECTIONS.length ? positions[i + 1]! : sectionScope.length;
     const heading = DETAIL_SECTIONS[i]!;
     // Skip past the **Heading** marker on the first line.
-    const firstNl = text.indexOf("\n", start);
+    const firstNl = sectionScope.indexOf("\n", start);
     const bodyStart = firstNl === -1 ? end : firstNl + 1;
-    const body = text.slice(bodyStart, end).trim();
+    const body = sectionScope.slice(bodyStart, end).trim();
     if (!body) return fail(`Section "${heading}" had no body`);
     bodies.push(body);
   }
+
+  const mermaid = mermaidMatch ? mermaidMatch[1]!.trim() : undefined;
 
   return ok({
     preConditions: bodies[0]!,
     steps: bodies[1]!,
     exitCriteria: bodies[2]!,
     edgeCases: bodies[3]!,
+    mermaid,
     raw: text,
   });
 }
@@ -321,6 +345,27 @@ function indexOfBoldHeading(text: string, heading: string, fromIndex: number): n
 function stripCodeFences(text: string): string {
   const fenceWrap = text.match(/^\s*```[\w-]*\n([\s\S]*?)\n```\s*$/);
   return fenceWrap ? fenceWrap[1]! : text;
+}
+
+/** Strip a code fence ONLY when it wraps the entire document (rare —
+ *  models sometimes wrap their whole response in ``` for "code-mode"
+ *  output). Unlike stripCodeFences, this does NOT pull content out
+ *  of intentional inner fences (e.g., the ```mermaid block inside a
+ *  workflow detail). */
+function unwrapDocumentFence(text: string): string {
+  const trimmed = text.trim();
+  // Only unwrap if the OPENING fence is on the very first line AND the
+  // CLOSING fence is on the very last line — that's the "whole document
+  // is wrapped" case. A response containing an inner ```mermaid block
+  // would have additional content after its closing fence (in our
+  // current prompt the mermaid block is last, but a stray newline would
+  // still mean the document doesn't start with ``` AND end with ```).
+  const m = trimmed.match(/^```[\w-]*\s*\r?\n([\s\S]*?)\r?\n```\s*$/);
+  if (!m) return text;
+  // Defensive: if the unwrapped content contains another mermaid fence,
+  // the outer wrap was likely intentional (the model genuinely
+  // wrapped the whole response). In our format that shouldn't happen.
+  return m[1]!;
 }
 
 function escapeRegex(s: string): string {

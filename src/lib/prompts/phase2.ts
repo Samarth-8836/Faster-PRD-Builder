@@ -82,9 +82,9 @@ Reply ONLY with markdown bullets in this exact format:
 
 export const WORKFLOW_DETAIL_SYSTEM = `You are detailing one user workflow for a software product. You will be given the Project Contract inside <contract>...</contract> and the workflow stub to expand inside <workflow>...</workflow>.
 
-Produce a complete spec for the workflow with FOUR labeled sub-sections in this exact order: Pre-conditions, Steps, Exit criteria, Edge cases.
+Produce a complete spec for the workflow with FIVE labeled sub-sections in this exact order: Pre-conditions, Steps, Exit criteria, Edge cases, Flow.
 
-OUTPUT FORMAT — strict, with section labels in bold:
+OUTPUT FORMAT — strict, with section labels in bold. The fifth section is a Mermaid flowchart diagram fenced in a code block:
 
 **Pre-conditions**
 - {condition 1}
@@ -102,19 +102,31 @@ OUTPUT FORMAT — strict, with section labels in bold:
 - {scenario}: {how the product handles it}
 - {scenario}: {how the product handles it}
 
+**Flow**
+
+\`\`\`mermaid
+flowchart TD
+    Start([Start]) --> S1["Step 1 — short label"]
+    S1 --> S2["Step 2"]
+    S2 --> S3["Step 3"]
+    S3 --> Done([Done])
+    S2 -- "edge case" --> Cancel([Cancel])
+\`\`\`
+
 Requirements:
 - Steps are imperative actions the persona takes. Each step should map to a single screen interaction (tap, type, drag, scroll). 3 to 8 steps.
 - Pre-conditions are facts that must be true before the workflow can start (e.g. "App is open", "User has at least one list").
 - Exit criteria are observable outcomes (e.g. "New task is visible in the list view", "Task is marked done").
 - Edge cases cover realistic user mistakes or system failures (e.g. "User cancels mid-flow", "Title is empty", "Due date is in the past").
+- The Flow diagram visualizes the same Steps as a Mermaid flowchart. Use the \`flowchart TD\` (top-down) direction, rectangular nodes for actions, stadium nodes \`([...])\` for Start/Done states, and labeled arrows for edge-case branches. Keep node labels short (≤6 words). One Mermaid block per workflow.
 - Use the personas, entities, and constraints from the contract — do not introduce new ones.
 
-Do not output anything before "**Pre-conditions**" or after the last edge case bullet. Do not wrap in code fences.`;
+Do not output anything before "**Pre-conditions**" or after the closing \`\`\` of the Flow block. The Mermaid block MUST start with \`\`\`mermaid on its own line and end with \`\`\` on its own line.`;
 
 export const WORKFLOW_DETAIL_CORRECTIVE_HINT = (reason: string) =>
   `Your previous response was rejected. Reason: ${reason}
 
-Reply ONLY with the four labeled sections in this order:
+Reply ONLY with the five labeled sections in this order:
 
 **Pre-conditions**
 - ...
@@ -128,7 +140,14 @@ Reply ONLY with the four labeled sections in this order:
 **Edge cases**
 - ...
 
-No code fences, no preamble.`;
+**Flow**
+
+\`\`\`mermaid
+flowchart TD
+    Start([Start]) --> ...
+\`\`\`
+
+No preamble, no closing text after the final code fence.`;
 
 // ---------------------------------------------------------------------------
 // 3. Screen extract

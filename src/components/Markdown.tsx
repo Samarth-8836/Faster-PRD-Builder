@@ -2,6 +2,7 @@
 
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Mermaid } from "./Mermaid";
 
 interface MarkdownProps {
   children: string;
@@ -36,10 +37,27 @@ export function Markdown({ children }: MarkdownProps) {
             <strong className="font-semibold text-neutral-100">{children}</strong>
           ),
           em: ({ children }) => <em className="italic text-neutral-300">{children}</em>,
-          code: ({ children }) => (
-            <code className="rounded bg-neutral-800 px-1 py-0.5 font-mono text-xs text-neutral-100">
+          // M14.3: ```mermaid blocks render as live SVG diagrams via the
+          // lazy-loaded Mermaid component. Other fenced code (including
+          // any language) and inline code render as monospace text. Note
+          // react-markdown wraps fenced code in <pre><code>, so a mermaid
+          // block ends up as <pre><Mermaid /></pre> — visually fine since
+          // the mermaid host div escapes the pre's whitespace styling.
+          code: ({ className, children }) => {
+            const lang = /language-(\w+)/.exec(className ?? "")?.[1];
+            if (lang === "mermaid") {
+              return <Mermaid chart={String(children)} />;
+            }
+            return (
+              <code className="rounded bg-neutral-800 px-1 py-0.5 font-mono text-xs text-neutral-100">
+                {children}
+              </code>
+            );
+          },
+          pre: ({ children }) => (
+            <pre className="my-3 overflow-x-auto rounded bg-transparent p-0 text-xs">
               {children}
-            </code>
+            </pre>
           ),
           a: ({ children, href }) => (
             <a

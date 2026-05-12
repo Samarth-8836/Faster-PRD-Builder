@@ -240,6 +240,23 @@ export const PRD_PIPELINE: PipelineConfig = {
   ui: {
     initialChatPlaceholder: "e.g. I want to build a simple todo app",
     interactiveSlot: SLOT_PROJECT_CONTRACT,
+    // M14.3: workflow_detail's fanout pauses per-item. When the user
+    // is on the Workflows top-tab, the bottom 50% renders the
+    // per-workflow mermaid diagram from the WorkflowDetail.mermaid
+    // field (extracted by the parser). itemId is
+    // "detail:<idx>:<workflow-name>" — strip the prefix for the tab
+    // title.
+    perItemSlots: {
+      [String(SLOT_WORKFLOW_MAP)]: {
+        sourceStepId: STEP_WORKFLOW,
+        sourceSubStepId: "detail",
+        renderer: "mermaid",
+        itemTitleFromPayload: (_payload, itemId) => {
+          const parts = itemId.split(":");
+          return parts.slice(2).join(":") || itemId;
+        },
+      },
+    },
   },
   reviewChat: {
     prompt: "phase2.conversation",
@@ -340,6 +357,12 @@ ${trimContractForDetail(contract)}
             },
             parser: parseWorkflowDetail,
             concurrency: 1,
+            // M14.3: per-item review. Each workflow detail finishes,
+            // the user sees its mermaid diagram in the bottom panel,
+            // clicks "Mark reviewed → next" to advance to the next
+            // workflow. Lookahead is wired up by M14.5.
+            itemReview: true,
+            lookahead: 1,
             reduce: (_items, results) => results,
           },
         ],

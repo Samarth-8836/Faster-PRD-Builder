@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { ItemStatusBadge } from "./ItemStatusBadge";
 import { Markdown } from "./Markdown";
+import { Mermaid } from "./Mermaid";
 import { approve } from "@/hooks/useSSE";
 import { tryGetPipeline } from "@/lib/pipeline/configs";
 import type { PerItemSlotConfig } from "@/lib/pipeline/types";
@@ -154,15 +155,33 @@ function renderBody(
       <div className="text-sm text-neutral-600">Item not yet generated.</div>
     );
   }
-  // M14.2: only the "markdown" path is exercised in production. M14.3
-  // wires the actual mermaid renderer (inline ```mermaid code blocks
-  // become diagrams); M14.4 wires the iframe renderer for per-screen
-  // mockups. Both gracefully degrade to a code block here until then.
-  const text = typeof payload === "string" ? payload : safeStringify(payload);
-  if (renderer === "markdown" || renderer === "mermaid") {
+  if (renderer === "mermaid") {
+    // M14.3: workflow_detail parser populates payload.mermaid with the
+    // diagram text only (no ``` fences). Render it directly via the
+    // lazy-loaded Mermaid component so the diagram fills the panel.
+    if (
+      typeof payload === "object" &&
+      payload !== null &&
+      "mermaid" in payload &&
+      typeof (payload as { mermaid?: unknown }).mermaid === "string" &&
+      ((payload as { mermaid: string }).mermaid.trim().length > 0)
+    ) {
+      return <Mermaid chart={(payload as { mermaid: string }).mermaid} />;
+    }
+    // Fallback: feed the payload through Markdown so an embedded
+    // ```mermaid code block (if the parser didn't extract it) still
+    // renders via the Markdown component's mermaid handler.
+    const text = typeof payload === "string" ? payload : safeStringify(payload);
+    return <Markdown>{text}</Markdown>;
+  }
+  if (renderer === "markdown") {
+    const text = typeof payload === "string" ? payload : safeStringify(payload);
     return <Markdown>{text}</Markdown>;
   }
   if (renderer === "iframe") {
+    // M14.4 wires the actual per-screen iframe. Until then, surface
+    // the raw HTML as a code block.
+    const text = typeof payload === "string" ? payload : safeStringify(payload);
     return (
       <pre className="overflow-x-auto rounded bg-neutral-900 p-3 text-xs text-neutral-300">
         <code>{text}</code>
