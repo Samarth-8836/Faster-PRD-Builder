@@ -366,6 +366,28 @@ export interface PipelineUiConfig {
    *  (today: projectContract). The engine doesn't drive this slot — it's
    *  written by SessionManager.handlePhase1Chat. */
   interactiveSlot?: DocSlotId;
+  /** M14: per-item visualization mapping. When the active top-tab is a
+   *  slot id present in this map, DocumentPanel renders a vertical
+   *  split — top 50% is the existing slot view, bottom 50% is the
+   *  PerItemTabPanel rendering items from the source step's
+   *  `itemReviewState`. Absent slot ids render full-height as before. */
+  perItemSlots?: Record<string /* topTabSlotId */, PerItemSlotConfig>;
+}
+
+/** How the bottom-50% panel should render the per-item payload. */
+export type PerItemRenderer = "markdown" | "mermaid" | "iframe";
+
+export interface PerItemSlotConfig {
+  /** The pipeline step whose fanout output drives the bottom-tab strip. */
+  sourceStepId: StepId;
+  /** When the source step is a compose runner, the substep id of the
+   *  fanout. Undefined for bare fanout steps. */
+  sourceSubStepId?: string;
+  /** Which renderer to use for the per-item payload body. */
+  renderer: PerItemRenderer;
+  /** Build a user-facing tab title from the payload + itemId. Defaults
+   *  to the itemId. */
+  itemTitleFromPayload?: (payload: unknown, itemId: string) => string;
 }
 
 export interface PipelineConfig {

@@ -22,6 +22,7 @@ const PRD_SHORT_LABELS: Record<string, string> = {
 
 export function PhaseIndicator({ state, pipeline }: PhaseIndicatorProps) {
   const slots = useDocumentStore((s) => s.slots);
+  const itemReviewStateMap = useDocumentStore((s) => s.itemReviewState);
 
   /** Steps shown in the chip strip. Steps with `gate: "auto"` are internal
    *  pipeline glue (e.g., PRD's wireframeData) and are hidden from the user. */
@@ -45,9 +46,19 @@ export function PhaseIndicator({ state, pipeline }: PhaseIndicatorProps) {
       </span>
       {visibleSteps.map((step, i) => {
         const chip = stepChipState(state, step, slots, pipeline);
+        const review = itemReviewStateMap[String(step.id)];
+        const itemCount = review?.generationOrder.length ?? 0;
+        const reviewedCount = review
+          ? Object.values(review.reviewed).filter(Boolean).length
+          : 0;
+        const reviewSuffix =
+          itemCount > 0 ? ` ${reviewedCount}/${itemCount}` : "";
         return (
           <span key={String(step.id)} className="contents">
-            <SubChip state={chip} label={shortLabel(step, pipeline)} />
+            <SubChip
+              state={chip}
+              label={shortLabel(step, pipeline) + reviewSuffix}
+            />
             {i < visibleSteps.length - 1 && (
               <span className="text-neutral-700">›</span>
             )}

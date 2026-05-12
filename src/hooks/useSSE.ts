@@ -22,6 +22,25 @@ function stepTabSlotMap(
   );
 }
 
+/** For `review:item` states, find the top-tab slot id to surface. Most
+ *  pipelines just want the step's own first produced slot (workflow's
+ *  detail substep → workflowMap top-tab). The `perItemSlots` config
+ *  enables cross-step mapping (wireframeHtml's screens substep →
+ *  screenInventory top-tab in M14.4). */
+function tabSlotForReviewItem(
+  pipeline: PipelineConfig,
+  stepIdStr: string
+): string | undefined {
+  const perItemSlots = pipeline.ui?.perItemSlots;
+  if (perItemSlots) {
+    for (const [topTabSlotId, cfg] of Object.entries(perItemSlots)) {
+      if (String(cfg.sourceStepId) === stepIdStr) return topTabSlotId;
+    }
+  }
+  const step = pipeline.steps.find((s) => String(s.id) === stepIdStr);
+  return step?.produces[0] ? String(step.produces[0]) : undefined;
+}
+
 /** Switch the active tab to match the lifecycle state, when the tab's
  *  slot is finalized on the client. No-op if the slot isn't ready or
  *  the lifecycle doesn't map to a tab (phase1 / phase1_complete / running). */
@@ -35,6 +54,8 @@ function syncActiveTabToState(
   let slotId: string | undefined;
   if (state.kind === "review") {
     slotId = tabMap[String(state.stepId)];
+  } else if (state.kind === "review:item") {
+    slotId = tabSlotForReviewItem(pipeline, String(state.stepId));
   } else if (state.kind === "complete") {
     // At complete, show the final artifact (last step in topo order).
     const lastStep = pipeline.steps[pipeline.steps.length - 1];
@@ -42,7 +63,11 @@ function syncActiveTabToState(
   }
   if (!slotId) return;
   const doc = useDocumentStore.getState();
-  if (doc.slots[slotId]?.finalized) {
+  // review:item may fire BEFORE the source step's outer slot has been
+  // finalized (the fanout reduces to that slot only after the last item
+  // is approved). Allow the routing in that case so the bottom panel
+  // becomes visible immediately.
+  if (state.kind === "review:item" || doc.slots[slotId]?.finalized) {
     doc.setActiveTab(slotId);
   }
 }
@@ -129,7 +154,10 @@ export async function validatePhase1(sessionId: string): Promise<void> {
   }
 }
 
-export async function approve(sessionId: string): Promise<void> {
+export async function approve(
+  sessionId: string,
+  opts?: { itemId?: string }
+): Promise<void> {
   const chat = useChatStore.getState();
   useSessionStore.getState().setDrift(null);
   chat.setStreaming(true);
@@ -137,7 +165,7 @@ export async function approve(sessionId: string): Promise<void> {
     const response = await fetch("/api/approve", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId }),
+      body: JSON.stringify({ sessionId, itemId: opts?.itemId }),
     });
     if (!response.ok || !response.body) {
       const detail = await response.text().catch(() => "");
@@ -295,9 +323,45 @@ function dispatch(event: StreamEvent): void {
       return;
     case "slot":
       doc.setSlot(event.slotId, event.payload);
+      // M14: when a step's produces[0] just finalized, the fanout has
+      // fully reduced — clear any per-item state for that step so the
+      // bottom panel goes away (the step's outer review gate takes
+      // over from here).
+      {
+        const pipeline = tryGetPipeline(session.current?.pipelineId);
+        if (pipeline) {
+          for (const step of pipeline.steps) {
+            if (String(step.produces[0]) === event.slotId) {
+              doc.setItemReviewForStep(String(step.id), null);
+            }
+          }
+        }
+      }
       return;
     case "slot_cleared":
       doc.clearSlot(event.slotId);
+      return;
+    case "slot_item_ready":
+      doc.addItemReady(
+        event.stepId,
+        event.itemId,
+        event.payload,
+        event.subStepId
+      );
+      return;
+    case "slot_item_progress":
+      doc.setItemProgress(event.stepId, event.itemId, event.status);
+      return;
+    case "slot_item_marked":
+      if (event.status === "reviewed") {
+        doc.markItemReviewed(event.stepId, event.itemId);
+      } else if (event.status === "needs_re_review") {
+        doc.markItemNeedsReReview(event.stepId, event.itemId);
+      } else if (event.status === "updated") {
+        // M14.6 will fire this when the impact analyzer regenerates an
+        // item; treat the same as needs_re_review for UI purposes.
+        doc.markItemNeedsReReview(event.stepId, event.itemId);
+      }
       return;
     case "progress":
       if (event.status === "completed" && event.note) {
@@ -399,6 +463,15 @@ export async function loadSession(id: string): Promise<void> {
   doc.reset();
   for (const [slotId, payload] of Object.entries(s.slots)) {
     doc.setSlot(slotId, payload);
+  }
+  // M14: hydrate per-item review state. The server persists
+  // itemReviewState across requests (so a reload mid-pause survives);
+  // we wrap each entry with an empty `itemStatus` map (ephemeral
+  // in-flight LLM-call status, never persisted).
+  if (s.itemReviewState) {
+    for (const [stepId, persisted] of Object.entries(s.itemReviewState)) {
+      doc.setItemReviewForStep(stepId, { ...persisted, itemStatus: {} });
+    }
   }
   // Tab follows lifecycle on session load: pick the slot relevant to
   // the current state (review:X -> X's slot, complete -> last-step slot).
