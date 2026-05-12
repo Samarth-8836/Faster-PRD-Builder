@@ -9,6 +9,11 @@
  * it yet. Unit tests exercise the read-only methods over PRD_PIPELINE.
  */
 
+// Relative import with explicit .ts (not @/lib/logging) because the Node
+// test runner's --experimental-strip-types mode can't resolve TS path
+// aliases — engine.ts is imported by the read-only graph tests (topo,
+// preview), and Node's resolver requires .ts to find sibling modules.
+import { log } from "../logging/log.ts";
 import type { SessionLifecycle } from "./state";
 import type {
   ChangeHistoryWindow,
@@ -206,6 +211,17 @@ export class PipelineEngine {
       reviewedItems: args.reviewedItems,
     };
 
+    log.info("engine:runStep", args.sessionId, "step start", {
+      stepId: String(args.stepId),
+      runnerKind: step.runner.kind,
+      hasPriorResults: !!args.priorResults && Object.keys(args.priorResults).length > 0,
+      hasSubResults: !!args.subResults && Object.keys(args.subResults).length > 0,
+      reviewedCount: args.reviewedItems
+        ? Object.keys(args.reviewedItems).length
+        : 0,
+      onlyItemId: args.onlyItemId,
+    });
+
     const { runSingle, runFanout, runCompose } = await import(
       "./runners/index.ts"
     );
@@ -220,6 +236,9 @@ export class PipelineEngine {
         role,
         onDelta: args.onDelta,
         onRetry: args.onRetry,
+      });
+      log.info("engine:runStep", args.sessionId, "single step completed", {
+        stepId: String(args.stepId),
       });
       return {
         kind: "completed",
@@ -245,6 +264,12 @@ export class PipelineEngine {
         priorResults: args.priorResults,
       });
       if (result.kind === "paused") {
+        log.info("engine:runStep", args.sessionId, "fanout step paused", {
+          stepId: String(args.stepId),
+          itemId: result.itemId,
+          itemIndex: result.itemIndex,
+          total: result.total,
+        });
         return {
           kind: "paused",
           stepId: args.stepId,
@@ -255,6 +280,9 @@ export class PipelineEngine {
           generationOrder: result.generationOrder,
         };
       }
+      log.info("engine:runStep", args.sessionId, "fanout step completed", {
+        stepId: String(args.stepId),
+      });
       return {
         kind: "completed",
         outputs: remapToProducedSlots(step, result.slots),
@@ -287,6 +315,13 @@ export class PipelineEngine {
       onSubstepDelta: args.onSubstepDelta,
     });
     if (result.kind === "paused") {
+      log.info("engine:runStep", args.sessionId, "compose step paused", {
+        stepId: String(args.stepId),
+        subStepId: result.subStepId,
+        itemId: result.itemId,
+        itemIndex: result.itemIndex,
+        total: result.total,
+      });
       return {
         kind: "paused",
         stepId: args.stepId,
@@ -299,6 +334,9 @@ export class PipelineEngine {
         priorSubResults: result.priorSubResults,
       };
     }
+    log.info("engine:runStep", args.sessionId, "compose step completed", {
+      stepId: String(args.stepId),
+    });
     return {
       kind: "completed",
       outputs: remapToProducedSlots(step, result.slots),

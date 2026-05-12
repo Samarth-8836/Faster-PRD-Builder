@@ -24,6 +24,7 @@ import {
   changeLogWindowFor,
   ensureChangeLogCompressed,
 } from "@/lib/context";
+import { log } from "@/lib/logging";
 import { fireDiffSummary } from "@/lib/operations";
 import { PipelineEngine } from "@/lib/pipeline";
 import { getPipeline } from "@/lib/pipeline/configs";
@@ -75,12 +76,23 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
 
   let currentStepId: StepId = stepId;
 
+  log.info("stage:generic", sessionId, "entering", {
+    pipelineId: pipeline.id,
+    stepId: String(stepId),
+    feedback: !!feedback,
+    target,
+  });
+
   try {
     while (true) {
       const step = pipeline.steps.find((s) => s.id === currentStepId);
       if (!step) {
         throw new Error(`Unknown step id "${String(currentStepId)}"`);
       }
+      log.info("stage:generic", sessionId, "iterating step", {
+        stepId: String(currentStepId),
+        gate: step.gate,
+      });
 
       const runningState: SessionLifecycle = {
         kind: "running",
@@ -169,6 +181,13 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
       // M14: itemReview-paused fanout — persist partial state, emit
       // slot_item_ready, transition to review:item, return.
       if (result.kind === "paused") {
+        log.info("stage:generic", sessionId, "paused at item", {
+          stepId: String(currentStepId),
+          substepId: result.subStepId,
+          itemId: result.itemId,
+          itemIndex: result.itemIndex,
+          total: result.total,
+        });
         await persistAndEmitPause({
           sessionId,
           slotId: String(step.produces[0]),
@@ -234,12 +253,18 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
 
       // Decide what comes next based on the gate.
       if (step.gate === "terminal") {
+        log.info("stage:generic", sessionId, "step gate=terminal — completing", {
+          stepId: String(currentStepId),
+        });
         const completeState: SessionLifecycle = { kind: "complete" };
         await storage.setState(sessionId, completeState);
         sse.send({ type: "state", state: completeState });
         return;
       }
       if (step.gate === "review") {
+        log.info("stage:generic", sessionId, "step gate=review — pausing for user", {
+          stepId: String(currentStepId),
+        });
         const reviewState: SessionLifecycle = {
           kind: "review",
           stepId: currentStepId,
@@ -253,14 +278,26 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
       const next = engine.nextRunnableStep(refreshed.slots);
       if (!next) {
         // No more runnable steps — pipeline terminated. Move to complete.
+        log.info("stage:generic", sessionId, "no more runnable steps — completing");
         const completeState: SessionLifecycle = { kind: "complete" };
         await storage.setState(sessionId, completeState);
         sse.send({ type: "state", state: completeState });
         return;
       }
+      log.info("stage:generic", sessionId, "step gate=auto — chaining", {
+        fromStep: String(currentStepId),
+        toStep: String(next),
+      });
       currentStepId = next;
     }
   } catch (err: unknown) {
+    log.error(
+      "stage:generic",
+      sessionId,
+      "stage failed",
+      { currentStepId: String(currentStepId) },
+      err
+    );
     await storage.setState(sessionId, errorRollbackState);
     sse.send({ type: "state", state: errorRollbackState });
     sse.send({

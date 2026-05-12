@@ -1,5 +1,6 @@
 import { type ChatMessage, streamCompletion } from "@/lib/llm/provider";
 import type { ModelRole } from "@/lib/llm/config";
+import { log } from "@/lib/logging";
 import type { ParseResult } from "@/lib/parsers";
 
 export interface DeltaContext {
@@ -52,8 +53,24 @@ export async function execute<T>(input: ExecuteInput<T>): Promise<ExecuteResult<
   ];
   let lastError = "";
 
+  const systemFirstLine = input.system.split("\n", 1)[0]?.slice(0, 80) ?? "";
+  // M14.10: log every LLM call so a developer can see what's being sent
+  // and how long it took. sessionId isn't threaded into this layer, so
+  // pass null — caller logs (with sessionId + tag) sandwich the call.
+  log.info("llm:call", null, "starting LLM call", {
+    role: input.role ?? "default",
+    maxAttempts,
+    msgCount: messages.length,
+    systemFirstLine,
+    lastUserLen:
+      typeof messages[messages.length - 1]?.content === "string"
+        ? (messages[messages.length - 1]!.content as string).length
+        : 0,
+  });
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     let accumulated = "";
+    const attemptStart = Date.now();
     for await (const chunk of streamCompletion({
       role: input.role,
       messages,
@@ -62,14 +79,27 @@ export async function execute<T>(input: ExecuteInput<T>): Promise<ExecuteResult<
       accumulated += chunk.delta;
       input.onDelta?.(chunk.delta, { accumulated, attempt });
     }
+    const attemptMs = Date.now() - attemptStart;
 
     const parsed = input.parser(accumulated);
     if (parsed.ok) {
+      log.info("llm:call", null, "LLM call succeeded", {
+        attempt,
+        elapsedMs: attemptMs,
+        outputLen: accumulated.length,
+      });
       return { value: parsed.value, rawText: accumulated, attempts: attempt };
     }
 
     lastError = parsed.error;
     const canRetry = attempt < maxAttempts && Boolean(input.correctiveHint);
+    log.warn("llm:call", null, "LLM parse failed", {
+      attempt,
+      elapsedMs: attemptMs,
+      outputLen: accumulated.length,
+      reason: parsed.error,
+      willRetry: canRetry,
+    });
     if (!canRetry) break;
 
     input.onRetry?.(parsed.error, attempt + 1);
@@ -81,5 +111,9 @@ export async function execute<T>(input: ExecuteInput<T>): Promise<ExecuteResult<
     ];
   }
 
+  log.error("llm:call", null, "LLM call exhausted attempts", {
+    maxAttempts,
+    lastError,
+  });
   throw new Error(`Operation failed after ${maxAttempts} attempts: ${lastError}`);
 }

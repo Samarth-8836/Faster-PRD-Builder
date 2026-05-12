@@ -12,6 +12,7 @@
  */
 
 import { executeDAG } from "@/lib/dag";
+import { log } from "@/lib/logging";
 import { execute } from "@/lib/operations/executor";
 import { getPrompt } from "@/lib/prompts";
 import type { ModelRole } from "@/lib/llm/config";
@@ -74,14 +75,32 @@ export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
     // Resume case: substep already has a parsed result from a prior
     // request (engine threaded `priorSubResults` back in via ctx.subResults).
     if (subResults[substep.id] !== undefined) {
+      log.trace(
+        "runner:compose",
+        ctx.sessionId,
+        "substep already in subResults — skipping",
+        { substepId: substep.id }
+      );
       onSubstep?.(substep.id, "skipped");
       continue;
     }
 
     if (substep.kind === "single" && substep.skipIf?.(subResults, ctx)) {
+      log.info(
+        "runner:compose",
+        ctx.sessionId,
+        "substep skipIf=true — skipping",
+        { substepId: substep.id }
+      );
       onSubstep?.(substep.id, "skipped");
       continue;
     }
+
+    log.info("runner:compose", ctx.sessionId, "substep starting", {
+      substepId: substep.id,
+      substepKind: substep.kind,
+      itemReview: substep.kind === "fanout" ? !!substep.itemReview : undefined,
+    });
 
     onSubstep?.(substep.id, "started");
     try {
@@ -94,6 +113,17 @@ export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
             onFanoutItem?.(substep.id, itemId, status, note),
         });
         if (result.kind === "paused") {
+          log.info(
+            "runner:compose",
+            ctx.sessionId,
+            "substep paused at item",
+            {
+              substepId: substep.id,
+              itemId: result.itemId,
+              itemIndex: result.itemIndex,
+              total: result.total,
+            }
+          );
           // Note: do NOT mark the substep as completed; it isn't.
           return {
             kind: "paused",
@@ -107,6 +137,12 @@ export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
           };
         }
         subResults[substep.id] = result.value;
+        log.info(
+          "runner:compose",
+          ctx.sessionId,
+          "itemReview substep completed (all items reviewed)",
+          { substepId: substep.id }
+        );
         onSubstep?.(substep.id, "completed");
         continue;
       }
@@ -120,9 +156,22 @@ export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
         onSubstepDelta,
       });
       subResults[substep.id] = value;
+      log.info(
+        "runner:compose",
+        ctx.sessionId,
+        "substep completed",
+        { substepId: substep.id }
+      );
       onSubstep?.(substep.id, "completed");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      log.error(
+        "runner:compose",
+        ctx.sessionId,
+        "substep failed",
+        { substepId: substep.id },
+        err
+      );
       onSubstep?.(substep.id, "failed", msg);
       throw err;
     }
@@ -334,15 +383,42 @@ async function runItemReviewSubstep(
   const reviewedItems = ctx.reviewedItems ?? {};
   const generationOrder = [...itemIds];
 
+  log.info(
+    "runner:compose:itemReview",
+    ctx.sessionId,
+    "entering itemReview substep loop",
+    {
+      substepId: substep.id,
+      totalItems: items.length,
+      priorCount: Object.keys(ctx.priorResults ?? {}).length,
+      reviewedCount: Object.keys(reviewedItems).filter((k) => reviewedItems[k]).length,
+      itemIds,
+    }
+  );
+
   for (let i = 0; i < items.length; i++) {
     const id = itemIds[i]!;
 
     // Skip items that are both generated AND reviewed — they're behind us.
-    if (partialResults[id] !== undefined && reviewedItems[id]) continue;
+    if (partialResults[id] !== undefined && reviewedItems[id]) {
+      log.trace(
+        "runner:compose:itemReview",
+        ctx.sessionId,
+        "skipping reviewed item",
+        { substepId: substep.id, itemId: id, itemIndex: i }
+      );
+      continue;
+    }
 
     // Generate only if not already in partialResults. Harvested-from-
     // lookahead items are already populated — reuse them, no LLM call.
     if (partialResults[id] === undefined) {
+      log.info(
+        "runner:compose:itemReview",
+        ctx.sessionId,
+        "generating item",
+        { substepId: substep.id, itemId: id, itemIndex: i, total: items.length }
+      );
       opts.onFanoutItem?.(id, "started");
       try {
         const userMessage = substep.buildUserMessage(
@@ -379,6 +455,12 @@ async function runItemReviewSubstep(
     // even harvested-from-lookahead items must go through the foreground
     // review cycle, otherwise the runner would silently finalize the
     // step with unreviewed items in partialResults.
+    log.info(
+      "runner:compose:itemReview",
+      ctx.sessionId,
+      "pausing for review",
+      { substepId: substep.id, itemId: id, itemIndex: i, total: items.length }
+    );
     return {
       kind: "paused",
       itemId: id,
@@ -390,6 +472,12 @@ async function runItemReviewSubstep(
   }
 
   // All items generated AND reviewed — reduce to the substep's value.
+  log.info(
+    "runner:compose:itemReview",
+    ctx.sessionId,
+    "all items generated + reviewed — reducing substep",
+    { substepId: substep.id, totalItems: items.length }
+  );
   const ordered = itemIds.map((id) => partialResults[id]);
   return { kind: "completed", value: substep.reduce(items, ordered) };
 }

@@ -2,6 +2,7 @@ import {
   changeLogWindowFor,
   ensureChangeLogCompressed,
 } from "@/lib/context";
+import { log } from "@/lib/logging";
 import { fireDiffSummary } from "@/lib/operations";
 import { PipelineEngine } from "@/lib/pipeline";
 import {
@@ -50,6 +51,8 @@ export async function runWireframeStage(
   const { session, sse, signal } = input;
   const storage = getStorage();
   const sessionId = session.id;
+
+  log.info("stage:wireframe", sessionId, "entering");
 
   const runningDataState: SessionLifecycle = {
     kind: "running",
@@ -141,6 +144,16 @@ export async function runWireframeStage(
     const htmlItemReview =
       compressedSession.itemReviewState?.[String(PRD_STEP_IDS.wireframeHtml)];
 
+    log.info("stage:wireframe", sessionId, "calling engine.runStep(wireframeHtml)", {
+      hasItemReview: !!htmlItemReview,
+      reviewedCount: htmlItemReview
+        ? Object.keys(htmlItemReview.reviewed).length
+        : 0,
+      partialCount: htmlItemReview
+        ? Object.keys(htmlItemReview.partialResults).length
+        : 0,
+    });
+
     const htmlResult = await engine.runStep({
       stepId: PRD_STEP_IDS.wireframeHtml,
       sessionId,
@@ -205,6 +218,12 @@ export async function runWireframeStage(
     });
 
     if (htmlResult.kind === "paused") {
+      log.info("stage:wireframe", sessionId, "paused at screen", {
+        substepId: htmlResult.subStepId,
+        itemId: htmlResult.itemId,
+        itemIndex: htmlResult.itemIndex,
+        total: htmlResult.total,
+      });
       await persistAndEmitPause({
         sessionId,
         slotId: String(PRD_SLOT_IDS.wireframeFiles),
@@ -281,6 +300,13 @@ export async function runWireframeStage(
       note: "Wireframe ready - click the Wireframe tab to view",
     });
   } catch (err: unknown) {
+    log.error(
+      "stage:wireframe",
+      sessionId,
+      "stage failed",
+      {},
+      err
+    );
     const errState: SessionLifecycle = {
       kind: "review",
       stepId: PRD_STEP_IDS.screen,

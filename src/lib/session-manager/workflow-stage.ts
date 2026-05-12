@@ -2,6 +2,7 @@ import {
   changeLogWindowFor,
   ensureChangeLogCompressed,
 } from "@/lib/context";
+import { log } from "@/lib/logging";
 import { fireDiffSummary } from "@/lib/operations";
 import { PipelineEngine } from "@/lib/pipeline";
 import {
@@ -93,6 +94,15 @@ export async function runWorkflowStage(
     const itemReview =
       compressedSession.itemReviewState?.[String(PRD_STEP_IDS.workflow)];
 
+    log.info("stage:workflow", sessionId, "calling engine.runStep", {
+      hasItemReview: !!itemReview,
+      reviewedCount: itemReview ? Object.keys(itemReview.reviewed).length : 0,
+      partialCount: itemReview
+        ? Object.keys(itemReview.partialResults).length
+        : 0,
+      feedback: !!feedback,
+    });
+
     const result = await engine.runStep({
       stepId: PRD_STEP_IDS.workflow,
       sessionId,
@@ -163,6 +173,12 @@ export async function runWorkflowStage(
 
     // M14: itemReview pause path — persist + emit + early return.
     if (result.kind === "paused") {
+      log.info("stage:workflow", sessionId, "paused at item", {
+        substepId: result.subStepId,
+        itemId: result.itemId,
+        itemIndex: result.itemIndex,
+        total: result.total,
+      });
       await persistAndEmitPause({
         sessionId,
         slotId: String(PRD_SLOT_IDS.workflowMap),
@@ -182,6 +198,11 @@ export async function runWorkflowStage(
       });
       return;
     }
+
+    log.info("stage:workflow", sessionId, "step completed", {
+      detailCompleted,
+      detailTotal,
+    });
 
     const out = result.outputs;
     const slotId = PRD_SLOT_IDS.workflowMap;
@@ -230,6 +251,13 @@ export async function runWorkflowStage(
       note: "Workflows ready - review then approve to generate screens",
     });
   } catch (err: unknown) {
+    log.error(
+      "stage:workflow",
+      sessionId,
+      "stage failed",
+      { errorRollbackState: errorRollbackState.kind },
+      err
+    );
     await storage.setState(sessionId, errorRollbackState);
     sse.send({ type: "state", state: errorRollbackState });
     sse.send({

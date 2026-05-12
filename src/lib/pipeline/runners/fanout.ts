@@ -13,6 +13,7 @@
  */
 
 import { executeDAG } from "@/lib/dag";
+import { log } from "@/lib/logging";
 import { execute } from "@/lib/operations/executor";
 import { getPrompt } from "@/lib/prompts";
 import type { ModelRole } from "@/lib/llm/config";
@@ -183,15 +184,41 @@ async function runItemReviewLoop(
   const reviewedItems = ctx.reviewedItems ?? {};
   const generationOrder = [...itemIds];
 
+  log.info(
+    "runner:fanout",
+    ctx.sessionId,
+    "entering itemReview loop",
+    {
+      totalItems: items.length,
+      priorCount: Object.keys(priorResults ?? {}).length,
+      reviewedCount: Object.keys(reviewedItems).filter((k) => reviewedItems[k]).length,
+      itemIds,
+    }
+  );
+
   for (let i = 0; i < items.length; i++) {
     const id = itemIds[i]!;
 
     // Skip items that are both generated AND reviewed — they're behind us.
-    if (partialResults[id] !== undefined && reviewedItems[id]) continue;
+    if (partialResults[id] !== undefined && reviewedItems[id]) {
+      log.trace(
+        "runner:fanout",
+        ctx.sessionId,
+        "skipping reviewed item",
+        { itemId: id, itemIndex: i }
+      );
+      continue;
+    }
 
     // Generate if not already in partialResults (a harvested-from-lookahead
     // item may already be present — reuse it instead of re-generating).
     if (partialResults[id] === undefined) {
+      log.info(
+        "runner:fanout",
+        ctx.sessionId,
+        "generating item",
+        { itemId: id, itemIndex: i, total: items.length }
+      );
       onProgress?.(id, "started");
       try {
         const userMessage = runner.buildUserMessage(ctx, items[i], i);
@@ -224,6 +251,12 @@ async function runItemReviewLoop(
     // partialResults). Previously the loop silently continued past
     // already-done items, letting harvested items bypass the foreground
     // review cycle and silently finalize the step.
+    log.info(
+      "runner:fanout",
+      ctx.sessionId,
+      "pausing for review",
+      { itemId: id, itemIndex: i, total: items.length }
+    );
     return {
       kind: "paused",
       itemId: id,
@@ -235,6 +268,12 @@ async function runItemReviewLoop(
   }
 
   // All items generated AND reviewed — finalize.
+  log.info(
+    "runner:fanout",
+    ctx.sessionId,
+    "all items generated + reviewed — finalizing",
+    { totalItems: items.length }
+  );
   const ordered = itemIds.map((id) => partialResults[id]);
   return { kind: "completed", slots: runner.reduce(items, ordered, ctx) };
 }

@@ -8,6 +8,7 @@
  */
 
 import type { ModelRole } from "@/lib/llm/config";
+import { log } from "@/lib/logging";
 import { runOneComposeFanoutItem, type RunStepResult } from "@/lib/pipeline";
 import { getPipeline } from "@/lib/pipeline/configs";
 import type { SessionLifecycle } from "@/lib/pipeline/state";
@@ -69,6 +70,19 @@ export async function persistAndEmitPause(args: {
     pausedSubStepId: args.result.subStepId,
     priorSubResults: args.result.priorSubResults,
   };
+  log.info(
+    "itemreview:persistAndEmitPause",
+    args.sessionId,
+    "persisting paused state",
+    {
+      stepId: stepIdStr,
+      itemId: args.result.itemId,
+      itemIndex: args.result.itemIndex,
+      total: args.result.total,
+      generationOrder: args.result.generationOrder,
+      reviewedCount: Object.keys(itemReviewState.reviewed).length,
+    }
+  );
   await storage.setItemReviewState(
     args.sessionId,
     stepIdStr,
@@ -163,16 +177,22 @@ export async function emitPartialSlotForStep(args: {
       ctx
     );
   } catch (err) {
-    // Soft-fail: progressive update is a UX nicety, not correctness.
-    // eslint-disable-next-line no-console
-    console.warn(
-      `partialReduce threw for ${stepIdStr}/${review.pausedSubStepId}:`,
-      err instanceof Error ? err.message : String(err)
+    log.warn(
+      "itemreview:partialReduce",
+      args.sessionId,
+      "partialReduce threw — skipping progressive update",
+      { stepId: stepIdStr, substepId: review.pausedSubStepId },
     );
     return;
   }
 
   for (const [slotId, payload] of Object.entries(slots)) {
+    log.info(
+      "itemreview:partialReduce",
+      args.sessionId,
+      "emitting partial slot",
+      { stepId: stepIdStr, slotId, kind: (payload as { kind?: string }).kind }
+    );
     await storage.setSlot(args.sessionId, slotId, payload);
     // M14.9: mark the slot event partial so the client doesn't clear
     // its per-item bottom-panel mirror. The canonical step-finalize
@@ -208,7 +228,15 @@ export function kickLookaheadAfterPause(args: {
   role?: ModelRole;
 }): void {
   const { paused, sessionId, pipelineId, role } = args;
-  if (!paused.subStepId) return; // bare-fanout lookahead not implemented
+  if (!paused.subStepId) {
+    log.trace(
+      "itemreview:lookahead",
+      sessionId,
+      "skipping — bare-fanout lookahead not implemented",
+      { stepId: String(paused.stepId) }
+    );
+    return; // bare-fanout lookahead not implemented
+  }
 
   const pipeline = getPipeline(pipelineId);
   const step = pipeline.steps.find((s) => s.id === paused.stepId);
@@ -220,7 +248,15 @@ export function kickLookaheadAfterPause(args: {
   if (!substep || !substep.itemReview) return;
 
   const lookahead = substep.lookahead ?? 0;
-  if (lookahead <= 0) return;
+  if (lookahead <= 0) {
+    log.trace(
+      "itemreview:lookahead",
+      sessionId,
+      "skipping — lookahead disabled (lookahead<=0)",
+      { stepId: String(paused.stepId), substepId: paused.subStepId }
+    );
+    return;
+  }
 
   // Build a StepContext mirroring what engine.runStep used. The
   // background task needs the same inputs / priorOutputs /
@@ -244,18 +280,18 @@ export function kickLookaheadAfterPause(args: {
   try {
     items = substep.items(ctx, subResults);
   } catch (err) {
-    // Lookahead is best-effort — log and bail without affecting the
-    // user-visible flow.
-    // eslint-disable-next-line no-console
-    console.warn(
-      `Lookahead skipped: items() threw for ${String(paused.stepId)}/${paused.subStepId}:`,
-      err instanceof Error ? err.message : String(err)
+    log.warn(
+      "itemreview:lookahead",
+      sessionId,
+      "skipped — items() threw",
+      { stepId: String(paused.stepId), substepId: paused.subStepId }
     );
     return;
   }
   const itemIds = items.map((item, idx) => substep.itemId(item, idx));
 
   const startIdx = paused.itemIndex + 1;
+  const kicked: string[] = [];
   for (let i = startIdx; i < startIdx + lookahead && i < items.length; i++) {
     const itemId = itemIds[i]!;
     // Skip if already in partialResults (e.g., this is the second pass
@@ -264,6 +300,7 @@ export function kickLookaheadAfterPause(args: {
     // Skip if already pending in the store from a prior kick.
     const item = items[i]!;
     const idx = i;
+    kicked.push(itemId);
     lookaheadStore.kick({
       sessionId,
       stepId: String(paused.stepId),
@@ -280,6 +317,19 @@ export function kickLookaheadAfterPause(args: {
           role,
         }),
     });
+  }
+  if (kicked.length > 0) {
+    log.info(
+      "itemreview:lookahead",
+      sessionId,
+      "kicked background tasks",
+      {
+        stepId: String(paused.stepId),
+        substepId: paused.subStepId,
+        kicked,
+        lookahead,
+      }
+    );
   }
 }
 
@@ -303,7 +353,21 @@ export async function harvestAndEmitLookahead(args: {
     sessionId: args.sessionId,
     stepId: args.stepId,
   });
-  if (harvested.size === 0) return;
+  if (harvested.size === 0) {
+    log.trace(
+      "itemreview:harvest",
+      args.sessionId,
+      "nothing to harvest",
+      { stepId: args.stepId }
+    );
+    return;
+  }
+  log.info(
+    "itemreview:harvest",
+    args.sessionId,
+    "harvested lookahead results",
+    { stepId: args.stepId, count: harvested.size, items: [...harvested.keys()] }
+  );
 
   const session = await storage.getSession(args.sessionId);
   if (!session) return;
@@ -360,5 +424,6 @@ export async function harvestAndEmitLookahead(args: {
 /** Abort all in-flight lookaheads for a session. Called on rollback,
  *  iteration during review:item (M14.6), or session destroy. */
 export function abortLookaheads(sessionId: string): void {
+  log.info("itemreview:lookahead", sessionId, "aborting all lookaheads");
   lookaheadStore.abortAll(sessionId);
 }

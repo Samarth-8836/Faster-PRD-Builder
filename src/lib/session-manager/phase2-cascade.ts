@@ -23,6 +23,8 @@ import {
   PRD_SLOT_IDS,
   PRD_STEP_IDS,
 } from "@/lib/pipeline/configs/prd-builder";
+import { log } from "@/lib/logging";
+import type { IStorage } from "@/lib/storage";
 
 const SLOT_LABEL: Record<string, string> = Object.fromEntries(
   PRD_PIPELINE.slots.map((s) => [String(s.id), s.label] as const)
@@ -67,6 +69,12 @@ export async function runPhase2Cascade(
   input: RunPhase2CascadeInput
 ): Promise<void> {
   const { firstImpactStepId } = input;
+  log.info("cascade:prd", input.session.id, "dispatching", {
+    firstImpactStepId,
+    firstImpactItemId: input.firstImpactItemId,
+    fromState: input.state.kind,
+    fromStep: "stepId" in input.state ? String(input.state.stepId) : undefined,
+  });
 
   switch (firstImpactStepId) {
     case PRD_STEP_IDS.workflow:
@@ -78,6 +86,12 @@ export async function runPhase2Cascade(
     case PRD_STEP_IDS.wireframeHtml:
       return runWireframeHtmlImpact(input);
     default:
+      log.warn(
+        "cascade:prd",
+        input.session.id,
+        "unknown firstImpactStepId — skipping",
+        { firstImpactStepId }
+      );
       input.sse.send({
         type: "progress",
         op: "phase2.cascade",
@@ -89,6 +103,45 @@ export async function runPhase2Cascade(
 
 function isReviewOf(state: SessionLifecycle, stepId: string): boolean {
   return state.kind === "review" && state.stepId === stepId;
+}
+
+/**
+ * M14.10: When a cascade clears a slot, any itemReviewState whose step
+ * produces that slot is now stale — its partialResults reflect the OLD
+ * version of the slot's upstream inputs. If we leave it in place, the
+ * downstream step's fanout will see the items in partialResults +
+ * marked reviewed and skip regeneration entirely. The slot gets
+ * re-reduced from stale per-item results and the user's change is
+ * silently dropped.
+ *
+ * This helper clears itemReviewState for every step in PRD_PIPELINE
+ * whose `produces[0]` is in `clearedSlotIds`. We do it BEFORE the
+ * downstream stage re-runs so the fanout starts fresh.
+ *
+ * Without this, the M14.9b screen→wireframe auto-chain fed back the
+ * old per-screen HTMLs even after the user iterated Screen Inventory.
+ */
+async function clearItemReviewForClearedSlots(args: {
+  sessionId: string;
+  storage: IStorage;
+  clearedSlotIds: readonly string[];
+}): Promise<void> {
+  const cleared = new Set(args.clearedSlotIds);
+  for (const step of PRD_PIPELINE.steps) {
+    const produces0 = String(step.produces[0]);
+    if (!cleared.has(produces0)) continue;
+    log.info(
+      "cascade:prd",
+      args.sessionId,
+      "clearing stale itemReviewState",
+      { stepId: String(step.id), reason: `${produces0}-cleared` }
+    );
+    await args.storage.setItemReviewState(
+      args.sessionId,
+      String(step.id),
+      null
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -114,17 +167,26 @@ async function runWorkflowImpact(input: RunPhase2CascadeInput): Promise<void> {
   // included so the model can preserve prior workflows where compatible
   // and only evolve what the change demands. Downstream slots feed the
   // next-stage regen after the user approves.
-  for (const slotId of [
+  const workflowCleared = [
     PRD_SLOT_IDS.workflowMap,
     PRD_SLOT_IDS.screenInventory,
     PRD_SLOT_IDS.wireframeFiles,
     PRD_SLOT_IDS.wireframeData,
-  ]) {
+  ];
+  for (const slotId of workflowCleared) {
     if (session.slots[slotId]) {
       await storage.markSlotForRegen(session.id, slotId);
       sse.send({ type: "slot_cleared", slotId });
     }
   }
+  // M14.10: any itemReviewState whose step produces one of these slots
+  // is now stale — clear it so the downstream fanout regenerates items
+  // instead of reusing stale partialResults.
+  await clearItemReviewForClearedSlots({
+    sessionId: session.id,
+    storage,
+    clearedSlotIds: workflowCleared,
+  });
   // Refresh in-memory session so runWorkflowStage sees the updated
   // `slots` (workflow cleared) and `regenContext` (priors cached).
   const refreshed = (await storage.getSession(session.id))!;
@@ -167,16 +229,25 @@ async function runScreenImpact(input: RunPhase2CascadeInput): Promise<void> {
       : "Rewinding to the Screen stage; you'll re-approve the wireframe after",
   });
 
-  for (const slotId of [
+  const screenCleared = [
     PRD_SLOT_IDS.screenInventory,
     PRD_SLOT_IDS.wireframeFiles,
     PRD_SLOT_IDS.wireframeData,
-  ]) {
+  ];
+  for (const slotId of screenCleared) {
     if (session.slots[slotId]) {
       await storage.markSlotForRegen(session.id, slotId);
       sse.send({ type: "slot_cleared", slotId });
     }
   }
+  // M14.10: clear stale itemReviewState for wireframeHtml (produces
+  // wireframeFiles) so the screens fanout regenerates per-screen HTML
+  // against the new Screen Inventory rather than reusing stale ones.
+  await clearItemReviewForClearedSlots({
+    sessionId: session.id,
+    storage,
+    clearedSlotIds: screenCleared,
+  });
   const refreshed = (await storage.getSession(session.id))!;
 
   await runScreenStage({
@@ -331,6 +402,14 @@ async function runWireframeHtmlImpact(
       await storage.clearSlot(session.id, PRD_SLOT_IDS.wireframeData);
       sse.send({ type: "slot_cleared", slotId: PRD_SLOT_IDS.wireframeData });
     }
+    // M14.10: clear stale wireframeHtml.screens itemReviewState so the
+    // fanout regenerates against the change instead of reusing the old
+    // per-screen HTMLs (which would silently swallow the user's edit).
+    await clearItemReviewForClearedSlots({
+      sessionId: session.id,
+      storage,
+      clearedSlotIds: [PRD_SLOT_IDS.wireframeFiles, PRD_SLOT_IDS.wireframeData],
+    });
     await runWireframeStage({ session, sse, signal });
     return;
   }

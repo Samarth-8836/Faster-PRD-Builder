@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { log, summarizeSlot } from "@/lib/logging";
 import type {
   ChangeLogEntry,
   DiffSummary,
@@ -130,6 +131,10 @@ export class FileStorage implements IStorage {
     slotId: DocSlotId | string,
     payload: SlotPayload
   ): Promise<Session> {
+    log.info("storage:setSlot", id, "writing slot", {
+      slotId: String(slotId),
+      summary: summarizeSlot(payload),
+    });
     const session = await this.requireSession(id);
     const key = String(slotId);
     const existing = session.slots[key];
@@ -158,6 +163,7 @@ export class FileStorage implements IStorage {
     id: string,
     slotId: DocSlotId | string
   ): Promise<Session> {
+    log.info("storage:clearSlot", id, "clearing slot", { slotId: String(slotId) });
     const session = await this.requireSession(id);
     const key = String(slotId);
     const existing = session.slots[key];
@@ -179,6 +185,9 @@ export class FileStorage implements IStorage {
     id: string,
     slotId: DocSlotId | string
   ): Promise<Session> {
+    log.info("storage:markSlotForRegen", id, "stashing slot to regenContext", {
+      slotId: String(slotId),
+    });
     const session = await this.requireSession(id);
     const key = String(slotId);
     const existing = session.slots[key];
@@ -315,6 +324,14 @@ export class FileStorage implements IStorage {
     state: SessionLifecycle
   ): Promise<Session> {
     const session = await this.requireSession(id);
+    log.info("storage:setState", id, "lifecycle transition", {
+      from: session.state.kind,
+      fromStep:
+        "stepId" in session.state ? String(session.state.stepId) : undefined,
+      to: state.kind,
+      toStep: "stepId" in state ? String(state.stepId) : undefined,
+      itemId: "itemId" in state ? state.itemId : undefined,
+    });
     session.state = state;
     session.updatedAt = new Date().toISOString();
     await this.writeSession(session);
@@ -340,6 +357,10 @@ export class FileStorage implements IStorage {
   ): Promise<Session> {
     const session = await this.requireSession(id);
     if (state === null) {
+      log.info("storage:setItemReviewState", id, "clearing itemReviewState", {
+        stepId,
+        hadEntry: !!session.itemReviewState?.[stepId],
+      });
       if (session.itemReviewState && stepId in session.itemReviewState) {
         delete session.itemReviewState[stepId];
         if (Object.keys(session.itemReviewState).length === 0) {
@@ -350,6 +371,14 @@ export class FileStorage implements IStorage {
       }
       return session;
     }
+    log.info("storage:setItemReviewState", id, "writing itemReviewState", {
+      stepId,
+      generationCount: state.generationOrder.length,
+      reviewedCount: Object.keys(state.reviewed).filter(
+        (k) => state.reviewed[k]
+      ).length,
+      pausedSubStepId: state.pausedSubStepId,
+    });
     if (!session.itemReviewState) session.itemReviewState = {};
     session.itemReviewState[stepId] = state;
     session.updatedAt = new Date().toISOString();

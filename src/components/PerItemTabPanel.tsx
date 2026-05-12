@@ -55,8 +55,14 @@ export function PerItemTabPanel({ activeTab }: Props) {
     state.itemId === selected;
   const alreadyReviewed = Boolean(review.reviewed[selected]);
   const needsReReview = Boolean(review.needsReReview[selected]);
-  const canMarkReviewed =
-    (isPausedHere || needsReReview) && !alreadyReviewed && !streaming;
+  // M14.10: the eligibility-to-approve checks (paused-here OR
+  // needs-rereview AND not-already-reviewed) are independent of
+  // streaming. `streaming` only suppresses the click — we surface that
+  // distinction in the button text below ("Working…") so the user
+  // knows why the button is briefly inert after they just clicked it.
+  const eligibleToApprove =
+    (isPausedHere || needsReReview) && !alreadyReviewed;
+  const canMarkReviewed = eligibleToApprove && !streaming;
 
   const reviewedCount = useMemo(() => {
     return review.generationOrder.reduce(
@@ -140,18 +146,22 @@ export function PerItemTabPanel({ activeTab }: Props) {
           disabled={!canMarkReviewed}
           className="rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-neutral-800 disabled:text-neutral-500"
           title={
-            isPausedHere
-              ? "Approve this item and advance to the next"
-              : needsReReview
-                ? "Mark this item reviewed again"
-                : "Available only on the currently-paused item"
+            streaming && eligibleToApprove
+              ? "Server is preparing the next item — try again in a moment"
+              : isPausedHere
+                ? "Approve this item and advance to the next"
+                : needsReReview
+                  ? "Mark this item reviewed again"
+                  : "Available only on the currently-paused item"
           }
         >
           {alreadyReviewed
             ? "Reviewed"
-            : isPausedHere
-              ? "Mark reviewed → next"
-              : "Mark reviewed"}
+            : streaming && eligibleToApprove
+              ? "Working…"
+              : isPausedHere
+                ? "Mark reviewed → next"
+                : "Mark reviewed"}
         </button>
       </div>
     </div>

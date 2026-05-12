@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { log } from "@/lib/logging";
 import { makeSSEResponse } from "@/lib/streaming";
 import {
   NoContractError,
@@ -33,7 +34,14 @@ export async function POST(req: NextRequest) {
 
   const manager = getSessionManager();
 
+  log.info("api:chat", body.sessionId ?? null, "received chat request", {
+    msgLen: message.length,
+    isStart: !body.sessionId,
+    pipelineId: body.pipelineId,
+  });
+
   return makeSSEResponse(async (sse) => {
+    if (body.sessionId) sse.setSessionId(body.sessionId);
     try {
       if (!body.sessionId) {
         await manager.startSession({

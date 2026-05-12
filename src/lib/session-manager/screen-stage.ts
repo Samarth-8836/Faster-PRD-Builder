@@ -2,6 +2,7 @@ import {
   changeLogWindowFor,
   ensureChangeLogCompressed,
 } from "@/lib/context";
+import { log } from "@/lib/logging";
 import { fireDiffSummary } from "@/lib/operations";
 import { PipelineEngine } from "@/lib/pipeline";
 import {
@@ -56,6 +57,11 @@ export async function runScreenStage(
   } = input;
   const storage = getStorage();
   const sessionId = session.id;
+
+  log.info("stage:screen", sessionId, "entering", {
+    feedback: !!feedback,
+    errorRollbackTo: errorRollbackState.kind,
+  });
 
   const runningState: SessionLifecycle = {
     kind: "running",
@@ -187,6 +193,11 @@ export async function runScreenStage(
     const effectiveGate = screenStepConfig?.gate ?? "review";
 
     if (effectiveGate === "auto") {
+      log.info(
+        "stage:screen",
+        sessionId,
+        "gate=auto — chaining into wireframe stage"
+      );
       sse.send({
         type: "progress",
         op: "phase2.screen_stage",
@@ -214,6 +225,13 @@ export async function runScreenStage(
       note: "Screens ready - review then approve to generate the wireframe",
     });
   } catch (err: unknown) {
+    log.error(
+      "stage:screen",
+      sessionId,
+      "stage failed",
+      { errorRollbackState: errorRollbackState.kind },
+      err
+    );
     await storage.setState(sessionId, errorRollbackState);
     sse.send({ type: "state", state: errorRollbackState });
     sse.send({

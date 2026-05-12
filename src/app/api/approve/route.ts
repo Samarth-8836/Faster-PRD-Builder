@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { log } from "@/lib/logging";
 import { makeSSEResponse } from "@/lib/streaming";
 import {
   SessionBusyError,
@@ -34,7 +35,10 @@ export async function POST(req: NextRequest) {
 
   const manager = getSessionManager();
 
+  log.info("api:approve", sessionId, "received approve request", { itemId });
+
   return makeSSEResponse(async (sse) => {
+    sse.setSessionId(sessionId);
     try {
       await manager.approve({ sessionId, sse, signal: req.signal, itemId });
     } catch (err: unknown) {

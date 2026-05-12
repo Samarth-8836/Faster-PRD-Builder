@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { log } from "@/lib/logging";
 import { makeSSEResponse } from "@/lib/streaming";
 import {
   NoContractError,
@@ -28,7 +29,10 @@ export async function POST(req: NextRequest) {
 
   const manager = getSessionManager();
 
+  log.info("api:phaseComplete", sessionId, "received phase-complete request");
+
   return makeSSEResponse(async (sse) => {
+    sse.setSessionId(sessionId);
     try {
       await manager.completePhase1({ sessionId, sse, signal: req.signal });
     } catch (err: unknown) {

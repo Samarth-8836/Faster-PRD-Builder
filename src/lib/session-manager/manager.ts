@@ -23,6 +23,7 @@ import {
   type SessionSummary,
   type SuspendedSnapshot,
 } from "@/lib/storage";
+import { log } from "@/lib/logging";
 import { runStepStage } from "./generic-stage";
 import { runGenericCascade } from "./generic-cascade";
 import {
@@ -197,6 +198,10 @@ export class SessionManager {
     getPipeline(pipelineId);
 
     const id = randomUUID();
+    log.info("session:start", id, "creating session", {
+      pipelineId,
+      msgLen: trimmed.length,
+    });
     const session = await this.storage.createSession({
       id,
       title: "Untitled",
@@ -319,6 +324,12 @@ export class SessionManager {
       emitMeta(sse, refreshed);
 
       const state = refreshed.state;
+      log.info("chat:route", sessionId, "routing message", {
+        state: state.kind,
+        stepId: "stepId" in state ? String(state.stepId) : undefined,
+        itemId: "itemId" in state ? state.itemId : undefined,
+        msgLen: trimmed.length,
+      });
       switch (state.kind) {
         case "phase1":
         case "phase1_complete":
@@ -346,6 +357,7 @@ export class SessionManager {
           );
           return;
         case "running":
+          log.warn("chat:route", sessionId, "rejected — session is busy/running");
           throw new SessionBusyError(sessionId);
       }
     } finally {
@@ -516,12 +528,24 @@ export class SessionManager {
     const stepProducedSlot =
       (pipeline.steps.find((s) => s.id === state.stepId)?.produces[0] as string) ?? "";
 
+    log.info("chat:reviewItem", session.id, "entering per-item iteration", {
+      pausedStep: stepIdStr,
+      pausedItem: state.itemId,
+      msgLen: message.length,
+    });
+
     const conv = await runPhase2Conversation({
       session,
       userMessage: message,
       signal,
     });
     clearPendingPreview(session.id);
+
+    log.info("chat:reviewItem", session.id, "classifier result", {
+      mode: conv.mode,
+      firstImpactStepId: conv.mode === "change" ? conv.firstImpactStepId : undefined,
+      firstImpactItemId: conv.mode === "change" ? conv.firstImpactItemId : undefined,
+    });
 
     if (conv.mode === "question") {
       sse.send({ type: "assistant_message", content: conv.answer });
@@ -541,6 +565,10 @@ export class SessionManager {
       promptSlug: pipeline.reviewChat.driftPrompt,
       signal,
     });
+    log.info("chat:reviewItem", session.id, "drift result", {
+      classification: drift.classification,
+      driftType: drift.type,
+    });
     sse.send({
       type: "drift",
       classification: drift.classification,
@@ -558,6 +586,16 @@ export class SessionManager {
       conv.firstImpactStepId &&
       String(conv.firstImpactStepId) !== stepIdStr
     ) {
+      log.info(
+        "chat:reviewItem",
+        session.id,
+        "routing to cross-step cascade preview",
+        {
+          fromStep: stepIdStr,
+          toStep: String(conv.firstImpactStepId),
+          itemTarget: conv.firstImpactItemId,
+        }
+      );
       const preview = engineFor(session.pipelineId).previewCascade({
         firstImpactStepId: conv.firstImpactStepId as StepId,
         firstImpactItemId: conv.firstImpactItemId,
@@ -598,6 +636,12 @@ export class SessionManager {
       summary: extractItemSummary(id, review.partialResults[id]),
     }));
 
+    log.info("chat:reviewItem", session.id, "running impact analyzer", {
+      stepId: stepIdStr,
+      itemCount: items.length,
+      domain: deriveDomain(stepIdStr),
+    });
+
     let impact;
     try {
       impact = await runItemImpactAnalysis({
@@ -608,6 +652,13 @@ export class SessionManager {
         signal,
       });
     } catch (err) {
+      log.error(
+        "chat:reviewItem",
+        session.id,
+        "impact analyzer failed",
+        { stepId: stepIdStr, itemCount: items.length },
+        err
+      );
       sse.send({
         type: "progress",
         op: "phase2.item_impact",
@@ -619,6 +670,11 @@ export class SessionManager {
       });
       return;
     }
+
+    log.info("chat:reviewItem", session.id, "impact analyzer classified items", {
+      affected: impact.affected,
+      unaffectedCount: impact.unaffected.length,
+    });
 
     // Persist the user's change to chat (canonical "change applied"
     // record) only AFTER drift+impact have succeeded. This mirrors
@@ -781,6 +837,13 @@ export class SessionManager {
       // its own progress events.
       clearPendingPreview(sessionId);
 
+      log.info("session:confirmCascade", sessionId, "dispatching cascade", {
+        firstImpactStepId: pending.preview.firstImpactStepId,
+        firstImpactItemId: pending.preview.firstImpactItemId,
+        wasComplete,
+        startedFrom: session.state.kind,
+      });
+
       await dispatchCascade({
         session,
         sse,
@@ -817,6 +880,7 @@ export class SessionManager {
   }
 
   cancelCascade(input: CancelCascadeInput): void {
+    log.info("session:cancelCascade", input.sessionId, "clearing pending preview");
     clearPendingPreview(input.sessionId);
   }
 
@@ -829,6 +893,8 @@ export class SessionManager {
     if (this.busy.has(sessionId)) {
       throw new SessionBusyError(sessionId);
     }
+
+    log.info("session:completePhase1", sessionId, "phase1 → phase2 transition");
 
     this.busy.add(sessionId);
     try {
@@ -879,12 +945,28 @@ export class SessionManager {
       // still valid. Restore it instead of regenerating.
       const snapshot = refreshed.suspended;
       if (snapshot && contractsMatch(refreshed, snapshot)) {
+        log.info(
+          "session:completePhase1",
+          sessionId,
+          "restoring suspended phase2 snapshot (contract unchanged)"
+        );
         await this.restorePhase2(refreshed, snapshot, sse);
         return;
       }
       if (snapshot) {
+        log.info(
+          "session:completePhase1",
+          sessionId,
+          "discarding suspended snapshot (contract changed)"
+        );
         await this.storage.setSuspendedSnapshot(sessionId, null);
       }
+      log.info(
+        "session:completePhase1",
+        sessionId,
+        "running first phase2 stage",
+        { pipelineId: refreshed.pipelineId }
+      );
       await runFirstPhase2Stage(refreshed, sse, signal);
     } finally {
       this.busy.delete(sessionId);
@@ -976,6 +1058,12 @@ export class SessionManager {
       emitMeta(sse, session);
 
       const state = session.state;
+      log.info("session:approve", sessionId, "approve entry", {
+        state: state.kind,
+        stepId: "stepId" in state ? String(state.stepId) : undefined,
+        stateItemId: "itemId" in state ? state.itemId : undefined,
+        bodyItemId: itemId,
+      });
       // M14: item-level approve. Mark the just-reviewed item reviewed,
       // emit a slot_item_marked event, and resume the paused fanout
       // by re-dispatching the same step's stage runner. The stage
@@ -1117,9 +1205,11 @@ export class SessionManager {
   ): Promise<void> {
     const stepIdStr = String(state.stepId);
     if (itemId && itemId !== state.itemId) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `approve: itemId "${itemId}" doesn't match the paused item "${state.itemId}"; using the paused item`
+      log.warn(
+        "session:approve",
+        session.id,
+        "itemId mismatch — using paused item",
+        { bodyItemId: itemId, pausedItemId: state.itemId }
       );
     }
 
@@ -1129,6 +1219,14 @@ export class SessionManager {
         `Cannot approve item — session is in review:item but has no itemReviewState for step "${stepIdStr}". This is a bug.`
       );
     }
+
+    log.info("session:itemApprove", session.id, "marking item reviewed", {
+      stepId: stepIdStr,
+      itemId: state.itemId,
+      itemIndex: state.itemIndex,
+      total: state.total,
+      reviewedNow: Object.keys(review.reviewed).length + 1,
+    });
 
     // Mark the paused item reviewed.
     const updatedReview = {
@@ -1177,6 +1275,12 @@ export class SessionManager {
     // Re-dispatch the stage. The stage reads itemReviewState and
     // resumes the engine's fanout from where it left off.
     const refreshed = (await this.storage.getSession(session.id))!;
+    log.info(
+      "session:itemApprove",
+      session.id,
+      "re-dispatching stage after item approve",
+      { stepId: stepIdStr, pipelineId: refreshed.pipelineId }
+    );
     if (refreshed.pipelineId === PRD_PIPELINE_ID) {
       await this.dispatchPrdStage(state.stepId, refreshed, sse, signal);
     } else {
@@ -1212,6 +1316,12 @@ export class SessionManager {
           `Cannot roll back from ${session.state.kind}; rollback is only available from a review state or after the pipeline locks`
         );
       }
+
+      log.info("session:rollback", sessionId, "rollback to phase1", {
+        fromState: session.state.kind,
+        fromStep:
+          "stepId" in session.state ? String(session.state.stepId) : undefined,
+      });
 
       // Drop any stale pending cascade preview — the user is taking a
       // different path now, the in-memory plan is no longer valid.

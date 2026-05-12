@@ -48,8 +48,8 @@ export function parseItemImpact(
     );
     const unaffectedBody = text.slice(headerEnd(text, unaffectedIdx));
 
-    const affected = parseBullets(affectedBody);
-    const unaffected = parseBullets(unaffectedBody);
+    const affected = parseBullets(affectedBody, expectedIds);
+    const unaffected = parseBullets(unaffectedBody, expectedIds);
 
     const reasons: Record<string, string> = {};
     for (const { id, reason } of affected) reasons[id] = reason;
@@ -93,19 +93,40 @@ function headerEnd(text: string, headerIdx: number): number {
   return nl === -1 ? text.length : nl + 1;
 }
 
-function parseBullets(body: string): { id: string; reason: string }[] {
+function parseBullets(
+  body: string,
+  expectedIds: readonly string[]
+): { id: string; reason: string }[] {
+  // Item ids may themselves contain colons (PRD's workflow fanout uses
+  // ids of the form `detail:<idx>:<name>` — e.g. `detail:0:manage-a-task`).
+  // The single-character split on the first colon used to misparse those
+  // — the id captured was just `detail` and the rest of the real id leaked
+  // into the reason. We now use the expected-id set: each bullet starts
+  // with `- ` followed by exactly one expected id, then `:` + reason.
+  // Sort expected ids longest-first to avoid a shorter id being a prefix
+  // of a longer one (defensive — IDs are typically uniquely-prefixed).
+  const sortedExpected = [...expectedIds].sort((a, b) => b.length - a.length);
   const lines = body.split(/\r?\n/);
   const out: { id: string; reason: string }[] = [];
   for (const raw of lines) {
     const line = raw.trim();
     if (!line) continue;
     if (/^(AFFECTED|UNAFFECTED)\s*:/i.test(line)) continue; // header tail
-    // Expected format: "- <id>: <reason>"
-    const m = line.match(/^\s*-\s*([^:]+?)\s*:\s*(.+?)\s*$/);
-    if (!m) continue;
-    const id = m[1]!.trim();
-    const reason = m[2]!.trim();
-    if (id && reason) out.push({ id, reason });
+    // Strip leading `- ` (or other bullet markers) — tolerate `*` and `•`.
+    const dashStripped = line.replace(/^\s*[-*•]\s*/, "");
+    if (dashStripped === line) continue; // not a bullet at all
+
+    let matched: { id: string; reason: string } | null = null;
+    for (const expected of sortedExpected) {
+      if (!dashStripped.startsWith(expected)) continue;
+      const after = dashStripped.slice(expected.length);
+      // What follows the id must be a colon (with optional whitespace).
+      const reasonMatch = after.match(/^\s*:\s*(.+?)\s*$/);
+      if (!reasonMatch) continue;
+      matched = { id: expected, reason: reasonMatch[1]! };
+      break;
+    }
+    if (matched && matched.reason) out.push(matched);
   }
   return out;
 }

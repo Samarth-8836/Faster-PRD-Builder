@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { log } from "@/lib/logging";
 import { makeSSEResponse } from "@/lib/streaming";
 import {
   SessionBusyError,
@@ -39,12 +40,15 @@ export async function POST(req: NextRequest) {
 
   const manager = getSessionManager();
 
+  log.info("api:cascade", sessionId, "received cascade request", { action });
+
   if (action === "cancel") {
     manager.cancelCascade({ sessionId });
     return new Response(null, { status: 204 });
   }
 
   return makeSSEResponse(async (sse) => {
+    sse.setSessionId(sessionId);
     try {
       await manager.confirmCascade({ sessionId, sse, signal: req.signal });
     } catch (err: unknown) {
