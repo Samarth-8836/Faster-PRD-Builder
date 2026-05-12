@@ -256,6 +256,19 @@ export const PRD_PIPELINE: PipelineConfig = {
           return parts.slice(2).join(":") || itemId;
         },
       },
+      // M14.4: per-screen mockups during wireframeHtml.screens fanout.
+      // Cross-step mapping — the source step (wireframeHtml) is the
+      // FINAL step in the topo order, but the user reviews these
+      // mockups under the Screens top-tab (the immediately preceding
+      // step's slot). The bottom panel mounts an iframe pointing at
+      // /api/wireframe/<sessionId>/<itemId>.html — itemId is the
+      // screen id (from the fanout's itemId fn).
+      [String(SLOT_SCREEN_INVENTORY)]: {
+        sourceStepId: STEP_WIREFRAME_HTML,
+        sourceSubStepId: "screens",
+        renderer: "iframe",
+        itemTitleFromPayload: (_payload, itemId) => itemId,
+      },
     },
   },
   reviewChat: {
@@ -599,6 +612,14 @@ ${screensBlock}
             id: "screens",
             kind: "fanout",
             prompt: "phase2.screen_html",
+            // M14.4: per-screen review. The fanout pauses after each
+            // screen HTML finishes; the bottom-50% under the Screens
+            // top-tab renders the screen in an iframe via the
+            // wireframe API route (which serves from itemReviewState
+            // when wireframeFiles isn't reduced yet). Lookahead is
+            // wired by M14.5.
+            itemReview: true,
+            lookahead: 1,
             items: (ctx) => {
               const inventory =
                 getMarkdownContent(ctx.inputs, SLOT_SCREEN_INVENTORY) ?? "";

@@ -104,8 +104,20 @@ export function PerItemTabPanel({ activeTab }: Props) {
         </div>
       </div>
 
-      <div className="relative flex-1 overflow-y-auto px-5 py-4">
-        {renderBody(cfg.renderer, payload)}
+      <div
+        className={
+          cfg.renderer === "iframe"
+            ? "relative flex-1 overflow-hidden"
+            : "relative flex-1 overflow-y-auto px-5 py-4"
+        }
+      >
+        {renderBody({
+          renderer: cfg.renderer,
+          payload,
+          sessionId: current?.id ?? "",
+          itemId: selected,
+          itemVersion: review.itemVersion[selected] ?? 0,
+        })}
       </div>
 
       <div className="flex items-center justify-between border-t border-neutral-800 px-3 py-2">
@@ -146,13 +158,30 @@ export function PerItemTabPanel({ activeTab }: Props) {
   );
 }
 
-function renderBody(
-  renderer: PerItemSlotConfig["renderer"],
-  payload: unknown
-): React.ReactElement {
+interface RenderBodyArgs {
+  renderer: PerItemSlotConfig["renderer"];
+  payload: unknown;
+  /** Required for iframe renderer; ignored elsewhere. */
+  sessionId: string;
+  /** Required for iframe renderer; for PRD's wireframeHtml.screens
+   *  fanout, itemId IS the screen id. */
+  itemId: string;
+  /** Cache-buster query param so the iframe reloads on regen. */
+  itemVersion: number;
+}
+
+function renderBody({
+  renderer,
+  payload,
+  sessionId,
+  itemId,
+  itemVersion,
+}: RenderBodyArgs): React.ReactElement {
   if (payload === undefined || payload === null) {
     return (
-      <div className="text-sm text-neutral-600">Item not yet generated.</div>
+      <div className="px-5 py-4 text-sm text-neutral-600">
+        Item not yet generated.
+      </div>
     );
   }
   if (renderer === "mermaid") {
@@ -164,7 +193,7 @@ function renderBody(
       payload !== null &&
       "mermaid" in payload &&
       typeof (payload as { mermaid?: unknown }).mermaid === "string" &&
-      ((payload as { mermaid: string }).mermaid.trim().length > 0)
+      (payload as { mermaid: string }).mermaid.trim().length > 0
     ) {
       return <Mermaid chart={(payload as { mermaid: string }).mermaid} />;
     }
@@ -179,16 +208,35 @@ function renderBody(
     return <Markdown>{text}</Markdown>;
   }
   if (renderer === "iframe") {
-    // M14.4 wires the actual per-screen iframe. Until then, surface
-    // the raw HTML as a code block.
-    const text = typeof payload === "string" ? payload : safeStringify(payload);
+    // M14.4: per-screen HTML mockup served by /api/wireframe. The
+    // route reads from session.itemReviewState during the walk
+    // (before wireframeFiles is reduced) and falls back to the final
+    // fileset post-reduce. data.js is served from
+    // session.slots[wireframeData] on the fly, so window.DATA is
+    // populated and the inline render scripts work.
+    if (!sessionId || !itemId) {
+      return (
+        <div className="p-4 text-sm text-neutral-600">
+          Waiting for session metadata.
+        </div>
+      );
+    }
+    const src = `/api/wireframe/${encodeURIComponent(sessionId)}/${encodeURIComponent(itemId)}.html?v=${itemVersion}`;
     return (
-      <pre className="overflow-x-auto rounded bg-neutral-900 p-3 text-xs text-neutral-300">
-        <code>{text}</code>
-      </pre>
+      <iframe
+        // Keying on itemId+version forces a fresh DOM iframe (and a
+        // fresh fetch) whenever the screen is regenerated.
+        key={`${itemId}:${itemVersion}`}
+        src={src}
+        sandbox="allow-scripts"
+        title={`Screen mockup: ${itemId}`}
+        className="h-full w-full border-0 bg-white"
+      />
     );
   }
-  return <div className="text-sm text-neutral-600">Unknown renderer.</div>;
+  return (
+    <div className="px-5 py-4 text-sm text-neutral-600">Unknown renderer.</div>
+  );
 }
 
 function safeStringify(value: unknown): string {

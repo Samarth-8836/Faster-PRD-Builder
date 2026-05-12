@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { formatDataJs } from "@/lib/operations/format-helpers";
 import { getPipeline } from "@/lib/pipeline/configs";
 import { getStorage } from "@/lib/storage";
 
@@ -11,8 +12,17 @@ interface RouteParams {
 
 /**
  * Serves files from the session's wireframe fileset slot. Used as the
- * iframe src target for the Wireframe tab. Files live in the slot as a
- * flat map (filename -> UTF-8 content) and are looked up by name.
+ * iframe src target for the Wireframe tab AND (M14.4) for per-screen
+ * iframes mounted in the bottom-50% PerItemTabPanel during the
+ * wireframeHtml.screens fanout walk.
+ *
+ * Resolution order:
+ *   1. session.slots[wireframeFiles].files[path] (post-reduce, the
+ *      final clickable site)
+ *   2. session.itemReviewState[wireframeHtml].partialResults[screenId]
+ *      for "<screenId>.html" requests during the walk
+ *   3. formatDataJs(session.slots[wireframeData].data) for "data.js"
+ *      during the walk
  *
  * The iframe runs with `sandbox="allow-scripts"` (no allow-same-origin),
  * so cross-origin restrictions don't matter for this responder — we just
@@ -46,16 +56,66 @@ export async function GET(_req: NextRequest, ctx: RouteParams) {
       { status: 404 }
     );
   }
+
+  // 1. Final fileset (post-reduce). Standard path — the wireframe is
+  //    locked in and all files are present.
   const slot = session.slots[String(filesetSlot.id)];
-  if (!slot || slot.kind !== "fileset") {
-    return new Response("Wireframe not generated yet", { status: 404 });
+  if (slot && slot.kind === "fileset" && slot.files[filename] !== undefined) {
+    return serve(slot.files[filename]!, filename);
   }
 
-  const content = slot.files[filename];
-  if (content === undefined) {
-    return new Response(`File not found: ${filename}`, { status: 404 });
+  // 2. M14.4: per-screen partial during wireframeHtml.screens walk.
+  //    The fanout produces screen HTMLs one at a time into
+  //    itemReviewState.partialResults; the iframe in the bottom panel
+  //    requests them via this route before the wireframeFiles slot
+  //    reduces.
+  const htmlMatch = filename.match(/^([a-z][a-z0-9-]*)\.html$/i);
+  if (htmlMatch) {
+    const screenId = htmlMatch[1]!.toLowerCase();
+    // Look up via the pipeline's perItemSlots config so we don't
+    // hard-code the step id. Multiple iframe-renderer slots could
+    // exist in principle.
+    const perItem = pipeline.ui?.perItemSlots;
+    if (perItem) {
+      for (const cfg of Object.values(perItem)) {
+        if (cfg.renderer !== "iframe") continue;
+        const partial =
+          session.itemReviewState?.[String(cfg.sourceStepId)]?.partialResults?.[
+            screenId
+          ];
+        if (typeof partial === "string" && partial.length > 0) {
+          return serve(partial, filename);
+        }
+      }
+    }
   }
 
+  // 3. M14.4: data.js during the walk. The wireframeData step ran
+  //    before wireframeHtml.screens started, so the data slot is
+  //    populated. Re-format it on demand.
+  if (filename === "data.js") {
+    // Identify the wireframeData slot via the pipeline config — PRD
+    // declares one json slot dedicated to it.
+    const jsonSlots = pipeline.slots.filter((s) => s.kind === "json");
+    for (const s of jsonSlots) {
+      const dataSlot = session.slots[String(s.id)];
+      if (dataSlot && dataSlot.kind === "json") {
+        // formatDataJs is typed for DummyData (PRD's shape); cast at
+        // the boundary. Other pipelines that introduce iframe-rendered
+        // filesets would supply their own data.js shape via reduce —
+        // this fallback only fires for PRD's known shape.
+        const text = formatDataJs(
+          dataSlot.data as Parameters<typeof formatDataJs>[0]
+        );
+        return serve(text, filename);
+      }
+    }
+  }
+
+  return new Response(`File not found: ${filename}`, { status: 404 });
+}
+
+function serve(content: string, filename: string): Response {
   return new Response(content, {
     status: 200,
     headers: {

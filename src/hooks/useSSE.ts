@@ -466,11 +466,21 @@ export async function loadSession(id: string): Promise<void> {
   }
   // M14: hydrate per-item review state. The server persists
   // itemReviewState across requests (so a reload mid-pause survives);
-  // we wrap each entry with an empty `itemStatus` map (ephemeral
-  // in-flight LLM-call status, never persisted).
+  // we wrap each entry with empty ephemeral `itemStatus` and
+  // `itemVersion` maps (M14.4 — never persisted, client-side only).
+  // Items already in partialResults get a default version of 1 so
+  // the iframe cache-buster has a value to work with.
   if (s.itemReviewState) {
     for (const [stepId, persisted] of Object.entries(s.itemReviewState)) {
-      doc.setItemReviewForStep(stepId, { ...persisted, itemStatus: {} });
+      const itemVersion: Record<string, number> = {};
+      for (const id of Object.keys(persisted.partialResults)) {
+        itemVersion[id] = 1;
+      }
+      doc.setItemReviewForStep(stepId, {
+        ...persisted,
+        itemStatus: {},
+        itemVersion,
+      });
     }
   }
   // Tab follows lifecycle on session load: pick the slot relevant to

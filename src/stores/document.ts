@@ -22,6 +22,13 @@ export interface ItemReviewClient extends ItemReviewState {
   /** itemId -> ephemeral status. Cleared on session load; populated
    *  from `slot_item_progress` SSE events. */
   itemStatus: Record<string, ItemProgressStatus>;
+  /** itemId -> monotonically-increasing version. Bumps each time
+   *  `addItemReady` fires. Used as a cache-buster for iframe
+   *  renderers — appending `?v=<n>` to the iframe src forces a
+   *  reload when an item's content regenerates (e.g., M14.6
+   *  impact-analyzer-driven regeneration of a previously-reviewed
+   *  item). */
+  itemVersion: Record<string, number>;
 }
 
 /** Effective per-item badge state derived from server flags + ephemeral
@@ -93,6 +100,7 @@ const emptyClient: ItemReviewClient = {
   generationOrder: [],
   partialResults: {},
   itemStatus: {},
+  itemVersion: {},
 };
 
 export const useDocumentStore = create<DocumentStore>((set) => ({
@@ -178,11 +186,16 @@ export const useDocumentStore = create<DocumentStore>((set) => ({
       const partialResults = { ...existing.partialResults, [itemId]: payload };
       const itemStatus = { ...existing.itemStatus };
       delete itemStatus[itemId];
+      const itemVersion = {
+        ...existing.itemVersion,
+        [itemId]: (existing.itemVersion[itemId] ?? 0) + 1,
+      };
       const updated: ItemReviewClient = {
         ...existing,
         generationOrder,
         partialResults,
         itemStatus,
+        itemVersion,
         pausedSubStepId: pausedSubStepId ?? existing.pausedSubStepId,
       };
       const selectedItem = { ...s.selectedItem };
