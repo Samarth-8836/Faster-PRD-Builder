@@ -54,75 +54,105 @@ export async function runWireframeStage(
 
   log.info("stage:wireframe", sessionId, "entering");
 
-  const runningDataState: SessionLifecycle = {
-    kind: "running",
-    stepId: PRD_STEP_IDS.wireframeData,
-  };
-  await storage.setState(sessionId, runningDataState);
-  sse.send({ type: "state", state: runningDataState });
-  sse.send({
-    type: "progress",
-    op: "phase2.wireframe",
-    status: "started",
-    note: "Generating wireframe HTML and sample data",
-  });
-
   try {
     const compressedSession = await ensureChangeLogCompressed(sessionId);
     const changeHistory = changeLogWindowFor(compressedSession);
 
-    // Step 1: wireframeData
-    sse.send({
-      type: "progress",
-      op: "phase2.dummy_data",
-      status: "started",
-      note: "Generating realistic sample data",
-    });
-    const dataResult = await engine.runStep({
-      stepId: PRD_STEP_IDS.wireframeData,
-      sessionId,
-      inputs: compressedSession.slots,
-      priorOutputs: compressedSession.regenContext,
-      changeHistory,
-      signal,
-    });
-    if (dataResult.kind !== "completed") {
-      throw new Error(
-        "wireframeData step is a single runner; it cannot pause for itemReview"
-      );
-    }
-    const dataOut = dataResult.outputs;
-    const dataPayload = requireJson(dataOut, PRD_SLOT_IDS.wireframeData);
-    const dataKeyCount = Object.keys(
-      dataPayload.data as Record<string, unknown>
-    ).length;
+    // M14.10b: skip wireframeData regen when the slot is already
+    // populated. Each item-approve in the wireframeHtml.screens fanout
+    // re-dispatches the whole wireframe stage via dispatchPrdStage;
+    // without this skip we'd burn a 15–30s LLM call regenerating
+    // sample data on every approve, AND the data would change each
+    // time (LLM is non-deterministic) so already-reviewed screens
+    // would reference different sample data than the new ones.
+    //
+    // wireframeData regenerates only when the cascade dispatcher
+    // explicitly clears it (Screen Inventory iteration or Sample Data
+    // iteration), which is the correct behavior.
+    const existingData = compressedSession.slots[PRD_SLOT_IDS.wireframeData];
+    let dataOut: Record<string, SlotPayload>;
 
-    // Persist the data slot.
-    const beforeData =
-      compressedSession.regenContext?.[PRD_SLOT_IDS.wireframeData];
-    const afterData = await storage.setSlot(
-      sessionId,
-      PRD_SLOT_IDS.wireframeData,
-      dataPayload
-    );
-    sse.send({
-      type: "slot",
-      slotId: PRD_SLOT_IDS.wireframeData,
-      payload: afterData.slots[PRD_SLOT_IDS.wireframeData] as SlotPayload,
-    });
-    fireDiffSummary({
-      sessionId,
-      slotId: PRD_SLOT_IDS.wireframeData,
-      slotLabel: SLOT_LABEL[PRD_SLOT_IDS.wireframeData] ?? "Sample Data",
-      before: beforeData,
-      after: afterData.slots[PRD_SLOT_IDS.wireframeData]!,
-    });
-    sse.send({
-      type: "progress",
-      op: "phase2.dummy_data",
-      status: "completed",
-      note: `Sample data ready (${dataKeyCount} entities)`,
-    });
+    if (existingData && existingData.kind === "json") {
+      const entityCount = Object.keys(
+        existingData.data as Record<string, unknown>
+      ).length;
+      log.info(
+        "stage:wireframe",
+        sessionId,
+        "wireframeData populated — skipping regen",
+        { entityCount }
+      );
+      dataOut = { [PRD_SLOT_IDS.wireframeData]: existingData };
+      // No state transition or progress events — we go straight into
+      // the wireframeHtml step. The session is briefly still in
+      // review:item from the prior pause; the next setState below
+      // moves it to running:wireframeHtml.
+    } else {
+      // First pass or cascade-driven regen. Run the wireframeData step.
+      const runningDataState: SessionLifecycle = {
+        kind: "running",
+        stepId: PRD_STEP_IDS.wireframeData,
+      };
+      await storage.setState(sessionId, runningDataState);
+      sse.send({ type: "state", state: runningDataState });
+      sse.send({
+        type: "progress",
+        op: "phase2.wireframe",
+        status: "started",
+        note: "Generating wireframe HTML and sample data",
+      });
+      sse.send({
+        type: "progress",
+        op: "phase2.dummy_data",
+        status: "started",
+        note: "Generating realistic sample data",
+      });
+      const dataResult = await engine.runStep({
+        stepId: PRD_STEP_IDS.wireframeData,
+        sessionId,
+        inputs: compressedSession.slots,
+        priorOutputs: compressedSession.regenContext,
+        changeHistory,
+        signal,
+      });
+      if (dataResult.kind !== "completed") {
+        throw new Error(
+          "wireframeData step is a single runner; it cannot pause for itemReview"
+        );
+      }
+      dataOut = dataResult.outputs;
+      const dataPayload = requireJson(dataOut, PRD_SLOT_IDS.wireframeData);
+      const dataKeyCount = Object.keys(
+        dataPayload.data as Record<string, unknown>
+      ).length;
+
+      // Persist the data slot.
+      const beforeData =
+        compressedSession.regenContext?.[PRD_SLOT_IDS.wireframeData];
+      const afterData = await storage.setSlot(
+        sessionId,
+        PRD_SLOT_IDS.wireframeData,
+        dataPayload
+      );
+      sse.send({
+        type: "slot",
+        slotId: PRD_SLOT_IDS.wireframeData,
+        payload: afterData.slots[PRD_SLOT_IDS.wireframeData] as SlotPayload,
+      });
+      fireDiffSummary({
+        sessionId,
+        slotId: PRD_SLOT_IDS.wireframeData,
+        slotLabel: SLOT_LABEL[PRD_SLOT_IDS.wireframeData] ?? "Sample Data",
+        before: beforeData,
+        after: afterData.slots[PRD_SLOT_IDS.wireframeData]!,
+      });
+      sse.send({
+        type: "progress",
+        op: "phase2.dummy_data",
+        status: "completed",
+        note: `Sample data ready (${dataKeyCount} entities)`,
+      });
+    }
 
     // Transition to running:wireframeHtml.
     const runningHtmlState: SessionLifecycle = {
@@ -135,14 +165,21 @@ export async function runWireframeStage(
     // Step 2: wireframeHtml
     let screensTotal = 0;
     let screensCompleted = 0;
-    sse.send({
-      type: "progress",
-      op: "phase2.wireframe_shell",
-      status: "started",
-      note: "Building index.html",
-    });
     const htmlItemReview =
       compressedSession.itemReviewState?.[String(PRD_STEP_IDS.wireframeHtml)];
+    // M14.10b: only emit "Building index.html" when shell substep
+    // actually runs. On resume the compose runner skips shell because
+    // it's already in priorSubResults; emitting "started" then never
+    // emitting "completed" leaves a stuck ticker in the UI.
+    const shellAlreadyDone = !!htmlItemReview?.priorSubResults?.shell;
+    if (!shellAlreadyDone) {
+      sse.send({
+        type: "progress",
+        op: "phase2.wireframe_shell",
+        status: "started",
+        note: "Building index.html",
+      });
+    }
 
     log.info("stage:wireframe", sessionId, "calling engine.runStep(wireframeHtml)", {
       hasItemReview: !!htmlItemReview,

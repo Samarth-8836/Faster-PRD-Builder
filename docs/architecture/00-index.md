@@ -45,6 +45,7 @@ know it might have drifted from the code.
 | [11](11-adding-a-new-pipeline.md) | Adding a new pipeline | Step-by-step playbook, genericity guard rail, common pitfalls |
 | [12](12-configuration-and-testing.md) | Configuration & testing | Env vars, LLM setup, dev workflow, unit tests, manual tests |
 | [13](13-per-item-review.md) | Per-item review (M14) | `review:item` lifecycle, `RunStepResult`, lookahead store, impact analyzer, `perItemSlots`, two-tier approve, mermaid + iframe renderers |
+| [14](14-app-workflow-visualization.md) | App workflow visualization | Mermaid diagrams: lifecycle states, end-to-end sequence, per-item walk, wireframe stage internals, log-reading guide |
 
 ---
 
