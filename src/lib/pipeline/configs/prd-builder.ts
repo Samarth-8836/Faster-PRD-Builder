@@ -34,6 +34,7 @@ import {
   formatScreenInventory,
   formatScreenList,
   formatWorkflowMap,
+  formatWorkflowMapPartial,
   runWireframeSmokeTest,
   type DetailedWorkflow,
 } from "@/lib/operations/format-helpers";
@@ -388,6 +389,26 @@ ${trimContractForDetail(contract)}
           }));
           return {
             [SLOT_WORKFLOW_MAP]: makeMarkdown(formatWorkflowMap(detailed)),
+          };
+        },
+        // M14.7: progressive top-panel during the per-workflow walk.
+        // Each time `detail` pauses on a workflow, this re-renders the
+        // workflowMap with: (a) text-only entries for workflows whose
+        // detail finished but the user hasn't approved yet, (b) full
+        // entries (text + mermaid) for approved workflows, (c)
+        // "generating..." placeholders for not-yet-finished stubs.
+        partialReduce: (sub, pausedSubStepId, partial, _gen, reviewed) => {
+          if (pausedSubStepId !== "detail") return {};
+          const stubs = (sub.discovery as WorkflowStub[] | undefined) ?? [];
+          if (stubs.length === 0) return {};
+          const detailsById: Record<string, WorkflowDetail | undefined> = {};
+          for (const [itemId, value] of Object.entries(partial)) {
+            detailsById[itemId] = value as WorkflowDetail;
+          }
+          return {
+            [SLOT_WORKFLOW_MAP]: makeMarkdown(
+              formatWorkflowMapPartial(stubs, detailsById, reviewed)
+            ),
           };
         },
       },

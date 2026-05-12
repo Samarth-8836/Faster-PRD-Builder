@@ -141,6 +141,14 @@ export interface StepContext {
    *  `<change_history>` so the LLM has a record of *why* current artifact
    *  state looks the way it does — not just the artifact itself. */
   changeHistory?: ChangeHistoryWindow;
+  /** M14.7: itemId -> reviewed flag, threaded from
+   *  `Session.itemReviewState[stepId].reviewed`. Used by fanout/compose
+   *  itemReview loops to decide whether to pause on an item. The
+   *  invariant is: pause on every item that hasn't been marked
+   *  reviewed yet, even if it's already in `priorResults` (e.g.,
+   *  lookahead-harvested). Without this, harvested items would skip
+   *  the foreground review cycle and the step would silently finalize. */
+  reviewedItems?: Record<string, boolean>;
 }
 
 /** A SingleRunner produces one parsed value from one prompt. */
@@ -199,6 +207,40 @@ export interface ComposeRunner {
   /** Final reducer assembles slot payloads from substep results. */
   reduce: (
     results: Record<string, unknown>,
+    ctx: StepContext
+  ) => Record<string, SlotPayload>;
+  /** M14.7: progressive reducer called whenever an itemReview substep
+   *  pauses or an item is reviewed/harvested. Builds a "live" slot
+   *  payload from the substep results captured so far plus the
+   *  partial fanout results of the paused substep. Used by the manager
+   *  to write progressive top-panel updates while the user walks
+   *  through per-item review — without this, the slot stays empty
+   *  until the full `reduce` fires at step finalization.
+   *
+   *  Inputs:
+   *   - subResults: completed substep results (e.g., discovery for
+   *     workflow). Excludes the paused substep.
+   *   - pausedSubStepId: id of the substep currently in pause.
+   *   - partialFanoutResults: itemId -> parsed result for items
+   *     completed so far by the paused fanout substep.
+   *   - generationOrder: stable ordering of itemIds.
+   *   - reviewedItems: itemId -> reviewed flag from itemReviewState.
+   *     Lets the partial reducer differentiate "generated but not yet
+   *     reviewed" from "generated AND reviewed" for visual states
+   *     (e.g., include the mermaid diagram only after approval).
+   *   - ctx: the same StepContext the final reduce would see.
+   *
+   *  Returns: slot payloads to persist + emit as `slot` events.
+   *  Returning `{}` is fine — emits nothing.
+   *
+   *  Optional. When omitted, the step's slot stays empty until the
+   *  outer `reduce` fires at finalization (legacy behavior). */
+  partialReduce?: (
+    subResults: Record<string, unknown>,
+    pausedSubStepId: string,
+    partialFanoutResults: Record<string, unknown>,
+    generationOrder: readonly string[],
+    reviewedItems: Record<string, boolean>,
     ctx: StepContext
   ) => Record<string, SlotPayload>;
 }

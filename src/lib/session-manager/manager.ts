@@ -25,7 +25,11 @@ import {
 } from "@/lib/storage";
 import { runStepStage } from "./generic-stage";
 import { runGenericCascade } from "./generic-cascade";
-import { abortLookaheads, harvestAndEmitLookahead } from "./item-review";
+import {
+  abortLookaheads,
+  emitPartialSlotForStep,
+  harvestAndEmitLookahead,
+} from "./item-review";
 import { runPhase2Cascade } from "./phase2-cascade";
 import { runScreenStage } from "./screen-stage";
 import { runWireframeStage } from "./wireframe-stage";
@@ -1145,6 +1149,16 @@ export class SessionManager {
       stepId: stepIdStr,
       itemId: state.itemId,
       status: "reviewed",
+    });
+
+    // M14.7: re-emit the progressive top-panel slot — the just-approved
+    // item should pick up its full visualization (e.g., mermaid block
+    // for workflows) now that `reviewed[state.itemId] = true`.
+    await emitPartialSlotForStep({
+      sessionId: session.id,
+      stepId: state.stepId,
+      sse,
+      storage: this.storage,
     });
 
     // M14.5: harvest any lookahead results computed in the background

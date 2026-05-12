@@ -323,20 +323,12 @@ function dispatch(event: StreamEvent): void {
       return;
     case "slot":
       doc.setSlot(event.slotId, event.payload);
-      // M14: when a step's produces[0] just finalized, the fanout has
-      // fully reduced — clear any per-item state for that step so the
-      // bottom panel goes away (the step's outer review gate takes
-      // over from here).
-      {
-        const pipeline = tryGetPipeline(session.current?.pipelineId);
-        if (pipeline) {
-          for (const step of pipeline.steps) {
-            if (String(step.produces[0]) === event.slotId) {
-              doc.setItemReviewForStep(String(step.id), null);
-            }
-          }
-        }
-      }
+      // M14.7: do NOT clear itemReviewState on the slot event anymore —
+      // progressive partial-reduce emissions (M14.7 Bug 1 fix) also
+      // arrive as slot events during the per-item walk and we want
+      // the bottom panel to persist through them. The cleanup is now
+      // driven by the `state` event below, which fires the definitive
+      // "we're done with review:item" transition.
       return;
     case "slot_cleared":
       doc.clearSlot(event.slotId);
@@ -373,6 +365,7 @@ function dispatch(event: StreamEvent): void {
     case "state":
       if (session.current) {
         const currentPipelineId = session.current.pipelineId;
+        const prevState = session.current.state;
         session.setCurrent({
           ...session.current,
           state: event.state,
@@ -390,6 +383,35 @@ function dispatch(event: StreamEvent): void {
         // wireframeFiles), making it look like the user fast-forwarded
         // when really the lifecycle is at review:workflow.
         syncActiveTabToState(event.state, currentPipelineId);
+        // M14.7: when entering review:item, pin the bottom-tab
+        // selection to the paused item. addItemReady previously
+        // overwrote selectedItem on each slot_item_ready (including
+        // lookahead-harvested ones), leaving selected on the
+        // last-harvested item — which isn't the paused item, so
+        // `isPausedHere` failed and the Mark-reviewed button was
+        // disabled.
+        if (event.state.kind === "review:item") {
+          doc.setSelectedItem(
+            String(event.state.stepId),
+            event.state.itemId
+          );
+        }
+        // M14.7: when transitioning AWAY from review:item to anything
+        // other than another review:item on the same step (e.g., the
+        // step's outer review gate fires, or auto-advance to the next
+        // step), clear the previous step's itemReviewState mirror so
+        // the bottom panel goes away. This replaces the M14 "clear on
+        // slot event" logic which would tear down the panel during
+        // progressive partial-reduce emissions.
+        if (
+          prevState?.kind === "review:item" &&
+          !(
+            event.state.kind === "review:item" &&
+            String(event.state.stepId) === String(prevState.stepId)
+          )
+        ) {
+          doc.setItemReviewForStep(String(prevState.stepId), null);
+        }
       }
       return;
     case "validation_result": {

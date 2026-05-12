@@ -203,6 +203,7 @@ export class PipelineEngine {
       subResults: args.subResults,
       priorOutputs: args.priorOutputs,
       changeHistory: args.changeHistory,
+      reviewedItems: args.reviewedItems,
     };
 
     const { runSingle, runFanout, runCompose } = await import(
@@ -381,6 +382,11 @@ export interface RunStepArgs {
    *  to `StepContext.changeHistory` so step builders can include
    *  `<change_history>` in the prompt. */
   changeHistory?: ChangeHistoryWindow;
+  /** M14.7: itemId -> reviewed flag, forwarded to
+   *  `StepContext.reviewedItems`. Threaded from
+   *  `Session.itemReviewState[stepId].reviewed` by the stage runner so
+   *  itemReview fanout loops pause on every not-yet-reviewed item. */
+  reviewedItems?: Record<string, boolean>;
 }
 
 /** Discriminated result of `engine.runStep`. Bridges the compose/fanout

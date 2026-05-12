@@ -28,6 +28,64 @@ ${w.detail.raw.trim()}`;
 ${sections.join("\n\n---\n\n")}\n`;
 }
 
+/** M14.7: progressive Workflow Map for mid-fanout rendering. Builds the
+ *  same markdown structure as `formatWorkflowMap` but tolerates missing
+ *  / unreviewed entries:
+ *   - Stubs with no detail yet: render the stub + a "generating..." note.
+ *   - Stubs with detail but not yet reviewed: render the text content
+ *     WITHOUT the mermaid block — the user gets the written workflow
+ *     in the top panel; the diagram stays in the bottom per-item panel
+ *     until they explicitly approve. After approval, the next
+ *     partial-reduce pass includes the mermaid block.
+ *   - Stubs with detail and reviewed: full content including mermaid.
+ *
+ *  `detailsById` keys are the fanout itemIds (`detail:<idx>:<name>`).
+ *  `reviewedById` mirrors `itemReviewState.reviewed`. */
+export function formatWorkflowMapPartial(
+  stubs: readonly WorkflowStub[],
+  detailsById: Record<string, WorkflowDetail | undefined>,
+  reviewedById: Record<string, boolean>
+): string {
+  const sections = stubs.map((stub, i) => {
+    const itemId = `detail:${i}:${stub.name}`;
+    const detail = detailsById[itemId];
+    const reviewed = Boolean(reviewedById[itemId]);
+
+    if (!detail) {
+      return `## ${stub.name}
+
+${stub.description}
+
+_Detailed flow is being generated…_`;
+    }
+
+    const raw = detail.raw.trim();
+    const body = reviewed ? raw : stripMermaidBlock(raw);
+    return `## ${stub.name}
+
+${stub.description}
+
+${body}`;
+  });
+
+  return `# Workflow Map
+
+${sections.join("\n\n---\n\n")}\n`;
+}
+
+/** Strip a ```mermaid ... ``` fence (and an immediately-preceding "Flow"
+ *  heading) from a markdown string. Used by `formatWorkflowMapPartial`
+ *  to hide the diagram in the top panel until the user approves the
+ *  workflow. The bottom-50% per-item panel continues to render the
+ *  diagram standalone via the parsed `mermaid` field. */
+function stripMermaidBlock(markdown: string): string {
+  const stripped = markdown.replace(
+    /(?:^|\n)\s*(?:#{1,4}\s*Flow\s*\n+)?```mermaid[\s\S]*?```/g,
+    ""
+  );
+  return stripped.trim();
+}
+
 export function formatScreenInventory(screens: ScreenSpec[]): string {
   const sections = screens.map((s) => {
     const navStr = s.nav.length === 0 ? "_(none)_" : s.nav.join(", ");

@@ -14,7 +14,9 @@ import type { SessionLifecycle } from "@/lib/pipeline/state";
 import type {
   ChangeHistoryWindow,
   ComposeFanoutSubstep,
+  ComposeRunner,
   SlotPayload,
+  StepConfig,
   StepContext,
   StepId,
 } from "@/lib/pipeline/types";
@@ -32,7 +34,12 @@ export type PausedRunStepResult = Extract<RunStepResult, { kind: "paused" }>;
 /** Persist the paused-fanout state, emit `slot_item_ready` + `state`, and
  *  transition lifecycle to `review:item`. Caller returns immediately
  *  after invoking this — the request is done; the next user approve
- *  will resume. */
+ *  will resume.
+ *
+ *  M14.7: also calls the step's `partialReduce` (if defined) to emit
+ *  a progressive top-panel slot update so the user sees text of
+ *  generated items in the main artifact view, not just the bottom
+ *  per-item panel. */
 export async function persistAndEmitPause(args: {
   sessionId: string;
   /** The slot id the step's outputs eventually land in. Convention: the
@@ -68,6 +75,16 @@ export async function persistAndEmitPause(args: {
     itemReviewState
   );
 
+  // M14.7: progressive top-panel update. Persist + emit the partial
+  // slot BEFORE the slot_item_ready so the top panel shows generated
+  // text by the time the bottom tab focuses on this item.
+  await emitPartialSlotForStep({
+    sessionId: args.sessionId,
+    stepId: args.result.stepId,
+    sse: args.sse,
+    storage,
+  });
+
   // Surface the just-produced item so the UI can render it (M14.2+
   // bottom-tabs; M14.1 just logs/observes).
   args.sse.send({
@@ -91,6 +108,74 @@ export async function persistAndEmitPause(args: {
   };
   await storage.setState(args.sessionId, lifecycle);
   args.sse.send({ type: "state", state: lifecycle });
+}
+
+/** M14.7: call the compose runner's `partialReduce` (if defined) to
+ *  build a progressive top-panel slot payload from the current
+ *  itemReviewState, persist it, and emit a `slot` event. No-op if
+ *  the step isn't compose-runner or has no partialReduce.
+ *
+ *  Called from:
+ *   - `persistAndEmitPause` after each pause so the top panel updates
+ *     as items arrive.
+ *   - `handleItemApprove` after marking an item reviewed so the
+ *     "include mermaid only after approval" UX works.
+ *   - `harvestAndEmitLookahead` after merging harvested results.
+ *
+ *  Safe to call repeatedly; idempotent (setSlot just bumps version). */
+export async function emitPartialSlotForStep(args: {
+  sessionId: string;
+  stepId: StepId;
+  sse: SSEWriter;
+  storage?: IStorage;
+}): Promise<void> {
+  const storage = args.storage ?? getStorage();
+  const session = await storage.getSession(args.sessionId);
+  if (!session) return;
+  const pipeline = getPipeline(session.pipelineId);
+  const step: StepConfig | undefined = pipeline.steps.find(
+    (s) => s.id === args.stepId
+  );
+  if (!step || step.runner.kind !== "compose") return;
+  const runner = step.runner as ComposeRunner;
+  if (!runner.partialReduce) return;
+
+  const stepIdStr = String(args.stepId);
+  const review = session.itemReviewState?.[stepIdStr];
+  if (!review || !review.pausedSubStepId) return;
+
+  const subResults = review.priorSubResults ?? {};
+  const ctx: StepContext = {
+    sessionId: args.sessionId,
+    inputs: session.slots,
+    priorOutputs: session.regenContext,
+    subResults,
+  };
+
+  let slots: Record<string, SlotPayload>;
+  try {
+    slots = runner.partialReduce(
+      subResults,
+      review.pausedSubStepId,
+      review.partialResults,
+      review.generationOrder,
+      review.reviewed,
+      ctx
+    );
+  } catch (err) {
+    // Soft-fail: progressive update is a UX nicety, not correctness.
+    // eslint-disable-next-line no-console
+    console.warn(
+      `partialReduce threw for ${stepIdStr}/${review.pausedSubStepId}:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return;
+  }
+
+  for (const [slotId, payload] of Object.entries(slots)) {
+    await storage.setSlot(args.sessionId, slotId, payload);
+    args.sse.send({ type: "slot", slotId, payload });
+  }
 }
 
 /** M14.5: kick background lookahead tasks for the next N items in the
@@ -255,6 +340,17 @@ export async function harvestAndEmitLookahead(args: {
       payload: result,
     });
   }
+
+  // M14.7: refresh the top-panel partial slot now that harvested items
+  // are in partialResults. The text for those items should appear in
+  // the main artifact view immediately, without waiting for the user
+  // to navigate to them.
+  await emitPartialSlotForStep({
+    sessionId: args.sessionId,
+    stepId: args.stepId as StepId,
+    sse: args.sse,
+    storage,
+  });
 }
 
 /** Abort all in-flight lookaheads for a session. Called on rollback,

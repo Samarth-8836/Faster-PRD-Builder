@@ -149,6 +149,10 @@ export async function runWireframeStage(
       changeHistory,
       priorResults: htmlItemReview?.partialResults,
       subResults: htmlItemReview?.priorSubResults,
+      // M14.7: thread reviewed flags so the screens fanout pauses on
+      // every not-yet-reviewed screen even if it was harvested from
+      // lookahead.
+      reviewedItems: htmlItemReview?.reviewed,
       signal,
       onProgress: (event) => {
         if (event.kind === "substep") {

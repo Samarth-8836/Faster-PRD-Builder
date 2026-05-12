@@ -180,40 +180,50 @@ async function runItemReviewLoop(
   } = args;
 
   const partialResults: Record<string, unknown> = { ...(priorResults ?? {}) };
+  const reviewedItems = ctx.reviewedItems ?? {};
   const generationOrder = [...itemIds];
 
   for (let i = 0; i < items.length; i++) {
     const id = itemIds[i]!;
-    if (partialResults[id] !== undefined) continue; // already done
 
-    onProgress?.(id, "started");
-    try {
-      const userMessage = runner.buildUserMessage(ctx, items[i], i);
-      const { value } = await execute({
-        system: prompt.system,
-        messages: [
-          ...fewShot.flatMap((ex) => [
-            { role: "user" as const, content: ex.user },
-            { role: "assistant" as const, content: ex.assistant },
-          ]),
-          { role: "user" as const, content: userMessage },
-        ],
-        parser: runner.parser,
-        correctiveHint: prompt.correctiveHint,
-        signal,
-        role,
-        maxAttempts: runner.maxAttempts ?? 2,
-      });
-      partialResults[id] = value;
-      onProgress?.(id, "completed");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      onProgress?.(id, "failed", msg);
-      throw err;
+    // Skip items that are both generated AND reviewed — they're behind us.
+    if (partialResults[id] !== undefined && reviewedItems[id]) continue;
+
+    // Generate if not already in partialResults (a harvested-from-lookahead
+    // item may already be present — reuse it instead of re-generating).
+    if (partialResults[id] === undefined) {
+      onProgress?.(id, "started");
+      try {
+        const userMessage = runner.buildUserMessage(ctx, items[i], i);
+        const { value } = await execute({
+          system: prompt.system,
+          messages: [
+            ...fewShot.flatMap((ex) => [
+              { role: "user" as const, content: ex.user },
+              { role: "assistant" as const, content: ex.assistant },
+            ]),
+            { role: "user" as const, content: userMessage },
+          ],
+          parser: runner.parser,
+          correctiveHint: prompt.correctiveHint,
+          signal,
+          role,
+          maxAttempts: runner.maxAttempts ?? 2,
+        });
+        partialResults[id] = value;
+        onProgress?.(id, "completed");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        onProgress?.(id, "failed", msg);
+        throw err;
+      }
     }
 
-    // Pause after each item — the engine will surface the item via SSE,
-    // persist the partial state, and transition to review:item.
+    // Pause for review. M14.7: pause on every item until the user marks
+    // it reviewed — even if it was harvested from lookahead (already in
+    // partialResults). Previously the loop silently continued past
+    // already-done items, letting harvested items bypass the foreground
+    // review cycle and silently finalize the step.
     return {
       kind: "paused",
       itemId: id,
@@ -224,7 +234,7 @@ async function runItemReviewLoop(
     };
   }
 
-  // Resume case: every item already in priorResults — finalize.
+  // All items generated AND reviewed — finalize.
   const ordered = itemIds.map((id) => partialResults[id]);
   return { kind: "completed", slots: runner.reduce(items, ordered, ctx) };
 }

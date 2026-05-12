@@ -309,44 +309,54 @@ async function runItemReviewSubstep(
   // Resume: ctx.priorResults carries items already done from the prior
   // pause point. New items merge in until we pause again or finish.
   const partialResults: Record<string, unknown> = { ...(ctx.priorResults ?? {}) };
+  const reviewedItems = ctx.reviewedItems ?? {};
   const generationOrder = [...itemIds];
 
   for (let i = 0; i < items.length; i++) {
     const id = itemIds[i]!;
-    if (partialResults[id] !== undefined) continue;
 
-    opts.onFanoutItem?.(id, "started");
-    try {
-      const userMessage = substep.buildUserMessage(
-        ctx,
-        subResults,
-        items[i],
-        i
-      );
-      const { value } = await execute({
-        system: prompt.system,
-        messages: [
-          ...fewShot.flatMap((ex) => [
-            { role: "user" as const, content: ex.user },
-            { role: "assistant" as const, content: ex.assistant },
-          ]),
-          { role: "user" as const, content: userMessage },
-        ],
-        parser: substep.parser,
-        correctiveHint: prompt.correctiveHint,
-        signal: opts.signal,
-        role: opts.role,
-        maxAttempts: substep.maxAttempts ?? 2,
-      });
-      partialResults[id] = value;
-      opts.onFanoutItem?.(id, "completed");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      opts.onFanoutItem?.(id, "failed", msg);
-      throw err;
+    // Skip items that are both generated AND reviewed — they're behind us.
+    if (partialResults[id] !== undefined && reviewedItems[id]) continue;
+
+    // Generate only if not already in partialResults. Harvested-from-
+    // lookahead items are already populated — reuse them, no LLM call.
+    if (partialResults[id] === undefined) {
+      opts.onFanoutItem?.(id, "started");
+      try {
+        const userMessage = substep.buildUserMessage(
+          ctx,
+          subResults,
+          items[i],
+          i
+        );
+        const { value } = await execute({
+          system: prompt.system,
+          messages: [
+            ...fewShot.flatMap((ex) => [
+              { role: "user" as const, content: ex.user },
+              { role: "assistant" as const, content: ex.assistant },
+            ]),
+            { role: "user" as const, content: userMessage },
+          ],
+          parser: substep.parser,
+          correctiveHint: prompt.correctiveHint,
+          signal: opts.signal,
+          role: opts.role,
+          maxAttempts: substep.maxAttempts ?? 2,
+        });
+        partialResults[id] = value;
+        opts.onFanoutItem?.(id, "completed");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opts.onFanoutItem?.(id, "failed", msg);
+        throw err;
+      }
     }
 
-    // Pause after each item.
+    // M14.7: pause on every item until the user marks it reviewed —
+    // even harvested-from-lookahead items must go through the foreground
+    // review cycle, otherwise the runner would silently finalize the
+    // step with unreviewed items in partialResults.
     return {
       kind: "paused",
       itemId: id,
@@ -357,7 +367,7 @@ async function runItemReviewSubstep(
     };
   }
 
-  // All items in priorResults — reduce to the substep's value.
+  // All items generated AND reviewed — reduce to the substep's value.
   const ordered = itemIds.map((id) => partialResults[id]);
   return { kind: "completed", value: substep.reduce(items, ordered) };
 }

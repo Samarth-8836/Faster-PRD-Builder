@@ -122,6 +122,10 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
             : undefined,
         subResults:
           currentStepId === stepId ? itemReview?.priorSubResults : undefined,
+        // M14.7: thread reviewed flags so itemReview-mode fanout loops
+        // pause on every not-yet-reviewed item.
+        reviewedItems:
+          currentStepId === stepId ? itemReview?.reviewed : undefined,
         signal,
         onProgress: (event) => {
           if (event.kind === "substep") {

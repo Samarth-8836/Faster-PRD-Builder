@@ -102,6 +102,10 @@ export async function runWorkflowStage(
       feedback,
       priorResults: itemReview?.partialResults,
       subResults: itemReview?.priorSubResults,
+      // M14.7: thread reviewed flags so the fanout loop pauses on
+      // every not-yet-reviewed item (including ones already in
+      // partialResults from lookahead harvest).
+      reviewedItems: itemReview?.reviewed,
       signal,
       onProgress: (event) => {
         if (event.kind === "substep") {
