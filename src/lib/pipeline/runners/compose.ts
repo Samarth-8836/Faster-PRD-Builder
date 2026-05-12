@@ -38,6 +38,11 @@ export interface ComposeRunArgs {
     status: "started" | "completed" | "failed",
     note?: string
   ) => void;
+  /** M14.8: streaming-token callback for substeps that declare
+   *  `streamingSlotId`. The caller (stage runner) wires this to an
+   *  SSE `slot_delta` emission so the user sees the substep's output
+   *  building progressively in the target slot's top-panel view. */
+  onSubstepDelta?: (slotId: string, text: string) => void;
   /** Pipeline-step's modelRole (forwarded from engine.runStep). */
   role?: ModelRole;
 }
@@ -61,7 +66,8 @@ export type ComposeResult =
     };
 
 export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
-  const { runner, ctx, signal, onSubstep, onFanoutItem, role } = args;
+  const { runner, ctx, signal, onSubstep, onFanoutItem, onSubstepDelta, role } =
+    args;
   const subResults: Record<string, unknown> = { ...(ctx.subResults ?? {}) };
 
   for (const substep of runner.substeps) {
@@ -111,6 +117,7 @@ export async function runCompose(args: ComposeRunArgs): Promise<ComposeResult> {
         role,
         onFanoutItem: (itemId, status, note) =>
           onFanoutItem?.(substep.id, itemId, status, note),
+        onSubstepDelta,
       });
       subResults[substep.id] = value;
       onSubstep?.(substep.id, "completed");
@@ -139,6 +146,7 @@ async function runSubstep(
       status: "started" | "completed" | "failed",
       note?: string
     ) => void;
+    onSubstepDelta?: (slotId: string, text: string) => void;
   }
 ): Promise<unknown> {
   const prompt = getPrompt(substep.prompt);
@@ -146,6 +154,10 @@ async function runSubstep(
 
   if (substep.kind === "single") {
     const userMessage = substep.buildUserMessage(ctx, subResults);
+    // M14.8: when the substep declares streamingSlotId, route LLM
+    // tokens to the configured slot via the onSubstepDelta callback so
+    // the caller can emit slot_delta SSE events.
+    const streamingSlotId = substep.streamingSlotId;
     const { value } = await execute({
       system: prompt.system,
       messages: [
@@ -160,6 +172,16 @@ async function runSubstep(
       signal: opts.signal,
       role: opts.role,
       maxAttempts: substep.maxAttempts ?? 2,
+      onDelta:
+        streamingSlotId && opts.onSubstepDelta
+          ? (delta, ctxDelta) => {
+              // Only emit deltas on the first attempt — corrective
+              // retries would otherwise stream duplicate text.
+              if (ctxDelta.attempt === 1) {
+                opts.onSubstepDelta!(String(streamingSlotId), delta);
+              }
+            }
+          : undefined,
     });
     return value;
   }

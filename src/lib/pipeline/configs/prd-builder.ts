@@ -461,6 +461,14 @@ ${workflowMap.trim()}
               return block;
             },
             parser: parseScreens,
+            // M14.8: stream the LLM's raw output to the screenInventory
+            // slot so the user sees each screen entry appear in the
+            // top panel as it's generated, rather than waiting for the
+            // full extract + validate + correct cycle to finish. The
+            // compose reduce later replaces this with the canonical
+            // formatted inventory (built from the parsed ScreenSpec[]),
+            // so the streamed raw text is a transient progressive view.
+            streamingSlotId: SLOT_SCREEN_INVENTORY,
           },
           {
             id: "validate",

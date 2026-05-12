@@ -88,6 +88,14 @@ export async function runScreenStage(
       changeHistory,
       feedback,
       signal,
+      // M14.8: route extract-substep streaming tokens to slot_delta
+      // events so the screen inventory builds progressively in the
+      // top panel as the LLM produces it. The compose reduce later
+      // replaces the streamed raw output with the canonical
+      // formatted screen inventory.
+      onSubstepDelta: (slotId, text) => {
+        sse.send({ type: "slot_delta", slotId, text });
+      },
       onProgress: (event) => {
         if (event.kind !== "substep") return;
         if (event.substepId === "extract" && event.status === "completed") {

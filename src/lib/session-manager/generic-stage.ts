@@ -127,6 +127,12 @@ export async function runStepStage(input: StageRunInput): Promise<void> {
         reviewedItems:
           currentStepId === stepId ? itemReview?.reviewed : undefined,
         signal,
+        // M14.8: route compose-substep streaming tokens to slot_delta
+        // events so any pipeline whose step declares
+        // `streamingSlotId` gets a progressive top-panel update.
+        onSubstepDelta: (slotId, text) => {
+          sse.send({ type: "slot_delta", slotId, text });
+        },
         onProgress: (event) => {
           if (event.kind === "substep") {
             sse.send({

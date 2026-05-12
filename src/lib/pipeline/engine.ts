@@ -284,6 +284,7 @@ export class PipelineEngine {
           status,
           note,
         }),
+      onSubstepDelta: args.onSubstepDelta,
     });
     if (result.kind === "paused") {
       return {
@@ -387,6 +388,11 @@ export interface RunStepArgs {
    *  `Session.itemReviewState[stepId].reviewed` by the stage runner so
    *  itemReview fanout loops pause on every not-yet-reviewed item. */
   reviewedItems?: Record<string, boolean>;
+  /** M14.8: streaming-token callback for compose substeps that
+   *  declare `streamingSlotId`. The stage runner wires this to an
+   *  SSE `slot_delta` emission so the user sees the substep's output
+   *  building progressively in the target slot's top-panel view. */
+  onSubstepDelta?: (slotId: string, text: string) => void;
 }
 
 /** Discriminated result of `engine.runStep`. Bridges the compose/fanout

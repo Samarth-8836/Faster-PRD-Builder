@@ -262,6 +262,16 @@ export interface ComposeSingleSubstep {
    *  being regenerated). */
   skipIf?: (sub: Record<string, unknown>, ctx: StepContext) => boolean;
   maxAttempts?: number;
+  /** M14.8: when set, the substep's streaming LLM tokens are emitted
+   *  as `slot_delta` events targeting this slot id, so the user sees
+   *  the substep's output building up in the document panel in real
+   *  time instead of waiting for the whole compose reduce to fire.
+   *  After the compose reduce produces the canonical slot payload,
+   *  the `slot` event replaces the streamed content (which may be
+   *  raw LLM output) with the formatted version. Used by PRD's
+   *  `screen.extract` substep to stream the screen inventory into
+   *  the Screens top-tab as the LLM produces it. */
+  streamingSlotId?: DocSlotId;
 }
 
 export interface ComposeFanoutSubstep {
